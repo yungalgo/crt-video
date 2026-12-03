@@ -10,6 +10,16 @@ Adds curved CRT glass, phosphor trails, RGB convergence and halation, scanlines,
 
 Runs natively on Metal, Vulkan, and DX12 (with software fallback via `--software-gpu`), hitting ~440 fps at 720p and ~190 fps at 1080p on Apple M3 Pro (`libx264 veryfast`).
 
+## Why
+
+Getting an authentic CRT look on a video is surprisingly hard. Most quick filters just slap flat scanlines over a rectangle, while the ones that actually nail the feel are trapped inside heavy setups:
+
+- **Stock `ffmpeg` filters** are easy to script, but cannot reproduce real multi-pass phosphor trails, halation, or curved-glass optics.
+- **Video editor plugins (After Effects, Resolve, Premiere)** can look great, but they are heavy GUI workflows that do not fit into scripts, batch jobs, or backend pipelines.
+- **WebGL and emulator shaders** look authentic live, but turning them into deterministic offline video means fragile headless-browser or capture hacks that crawl and drop frames.
+
+`crt-video` gives you the authentic multi-pass look without the heavyweight setup: one fast, repeatable CLI command (or Rust library) for retro game trailers, music and social clips, stylized UI demos (`--preset clean`), or automated video pipelines.
+
 ## Install
 
 Requires `ffmpeg` and `ffprobe` on `PATH`, plus Rust 1.88+.
