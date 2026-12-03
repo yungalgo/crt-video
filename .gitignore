@@ -5,8 +5,10 @@ Cargo.lock
 *.mov
 *.mkv
 *.webm
+*.gif
 *.png
 *.jpg
+!docs/**/*.gif
 !docs/**/*.png
 tmp/
 samples/

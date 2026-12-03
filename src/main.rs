@@ -1,33 +1,36 @@
-mod ffmpeg;
-mod params;
-mod renderer;
-
-use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::Parser;
-
-use crate::ffmpeg::{AudioMode, EncodeConfig, probe_video, spawn_decoder, spawn_encoder};
-use crate::params::{CrtParams, Preset, parse_hex_color};
-use crate::renderer::CrtRenderer;
+use crt_video::ffmpeg::AudioMode;
+use crt_video::params::{CrtParams, CrtParamsPatch, Preset, parse_hex_color, parse_rgb_triple};
+use crt_video::{ProcessJob, process_video};
 
 /// Fast GPU-accelerated offline CRT video filter CLI.
 #[derive(Parser, Debug)]
 #[command(name = "crt-video", version, about)]
 struct Cli {
     /// Input video file (any format readable by ffmpeg).
-    input: PathBuf,
+    #[arg(required_unless_present = "dump_preset")]
+    input: Option<PathBuf>,
 
     /// Output video path (default: <input>-crt.mp4).
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Visual preset.
+    /// Built-in visual preset (Layer 1 defaults).
     #[arg(long, value_enum, default_value_t = Preset::Classic)]
     preset: Preset,
 
+    /// Optional JSON config file overriding the preset (Layer 2).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+
+    /// Print the resolved CRT parameters as JSON and exit (great for creating custom configs).
+    #[arg(long)]
+    dump_preset: bool,
+
+    // --- Trim & Output Geometry ---
     /// Start offset in seconds.
     #[arg(long)]
     start: Option<f64>,
@@ -36,6 +39,19 @@ struct Cli {
     #[arg(long)]
     duration: Option<f64>,
 
+    /// Output width in pixels (maintains aspect ratio if --height is omitted).
+    #[arg(long)]
+    width: Option<u32>,
+
+    /// Output height in pixels (maintains aspect ratio if --width is omitted).
+    #[arg(long)]
+    height: Option<u32>,
+
+    /// Override output frame rate (e.g. 24, 30, 60).
+    #[arg(long)]
+    fps: Option<f64>,
+
+    // --- CRT Shader Overrides (Layer 3) ---
     /// Barrel curvature blend (0.0 = flat, 0.6 = classic, 1.0 = full).
     #[arg(long)]
     curvature: Option<f32>,
@@ -60,6 +76,14 @@ struct Cli {
     #[arg(long)]
     scanlines: Option<f32>,
 
+    /// Scanline density factor (classic = 1.5).
+    #[arg(long)]
+    scanline_density: Option<f32>,
+
+    /// Scanline roll speed (classic = 6.0; 0.0 = static).
+    #[arg(long)]
+    scanline_speed: Option<f32>,
+
     /// Vertical shadow mask strength (0.0 = off, 0.23 = classic).
     #[arg(long)]
     shadow_mask: Option<f32>,
@@ -76,6 +100,30 @@ struct Cli {
     #[arg(long)]
     flicker: Option<f32>,
 
+    /// Wide halation/phosphor Gaussian blur radius in pixels (0.0 = off, 1.0 = classic).
+    #[arg(long)]
+    blur_radius: Option<f32>,
+
+    /// Beam softness blur radius in pixels (0.0 = off, 0.17 = classic).
+    #[arg(long)]
+    softness_radius: Option<f32>,
+
+    /// RGB phosphor color tint as R,G,B floats (classic = 0.95,1.05,0.95; neutral = 1,1,1).
+    #[arg(long)]
+    tint: Option<String>,
+
+    /// Pre-filmic brightness gain (classic = 1.25).
+    #[arg(long)]
+    brightness: Option<f32>,
+
+    /// Dark-level phosphor floor lift (classic = 0.02).
+    #[arg(long)]
+    black_lift: Option<f32>,
+
+    /// Global shader animation speed scale (classic = 1.5).
+    #[arg(long)]
+    time_scale: Option<f32>,
+
     /// Border background hex color outside curved screen (default: #000000).
     #[arg(long)]
     bg_color: Option<String>,
@@ -84,17 +132,26 @@ struct Cli {
     #[arg(long)]
     reference_height: Option<f32>,
 
-    /// Video encoder passed to ffmpeg (-c:v).
+    // --- Encoding & Runtime ---
+    /// Video encoder passed to ffmpeg (-c:v, e.g. libx264, h264_videotoolbox, h264_nvenc).
     #[arg(long, default_value = "libx264")]
     encoder: String,
 
-    /// Encoder preset (used with libx264 / libx265).
+    /// Encoder speed preset (used with libx264 / libx265).
     #[arg(long, default_value = "veryfast")]
     encode_preset: String,
 
-    /// Constant rate factor (lower = higher quality).
+    /// Quality factor (CRF for x264/x265, CQ for NVENC, mapped to -q:v for VideoToolbox).
     #[arg(long, default_value_t = 18)]
     crf: u8,
+
+    /// Output pixel format passed to ffmpeg (-pix_fmt).
+    #[arg(long, default_value = "yuv420p")]
+    pix_fmt: String,
+
+    /// Optional ffmpeg hardware decoder acceleration (e.g. auto, videotoolbox, cuda, vaapi).
+    #[arg(long)]
+    hwaccel: Option<String>,
 
     /// Audio handling mode.
     #[arg(long, value_enum, default_value_t = AudioMode::Auto)]
@@ -118,187 +175,75 @@ fn default_output_path(input: &Path) -> PathBuf {
     parent.join(format!("{stem}-crt.mp4"))
 }
 
-fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => {
-                if filled == 0 {
-                    return Ok(false);
-                }
-                // Trailing partial bytes at EOF (ignore gracefully).
-                return Ok(false);
-            }
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e).context("Failed reading decoded RGBA frame from ffmpeg"),
-        }
+fn resolve_params(cli: &Cli) -> Result<CrtParams> {
+    // Layer 1: Preset baseline
+    let mut params = CrtParams::from_preset(cli.preset);
+
+    // Layer 2: Optional JSON config file
+    if let Some(config_path) = &cli.config {
+        let patch = CrtParamsPatch::from_json_file(config_path)?;
+        params.apply_patch(&patch);
     }
-    Ok(true)
+
+    // Layer 3: Explicit CLI flag overrides
+    let cli_patch = CrtParamsPatch {
+        curvature: cli.curvature,
+        phosphor_decay: cli.phosphor_decay,
+        phosphor_blend: cli.phosphor_blend,
+        aberration: cli.aberration,
+        ghosting: cli.ghosting,
+        scanlines: cli.scanlines,
+        scanline_density: cli.scanline_density,
+        scanline_speed: cli.scanline_speed,
+        shadow_mask: cli.shadow_mask,
+        vignette: cli.vignette,
+        noise: cli.noise,
+        flicker: cli.flicker,
+        blur_radius: cli.blur_radius,
+        softness_radius: cli.softness_radius,
+        tint: cli.tint.as_deref().map(parse_rgb_triple).transpose()?,
+        brightness: cli.brightness,
+        black_lift: cli.black_lift,
+        time_scale: cli.time_scale,
+        bg_color: cli.bg_color.as_deref().map(parse_hex_color).transpose()?,
+        reference_height: cli.reference_height,
+    };
+    params.apply_patch(&cli_patch);
+    Ok(params)
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if !cli.input.exists() {
-        bail!("Input file does not exist: {}", cli.input.display());
+    let params = resolve_params(&cli)?;
+
+    if cli.dump_preset {
+        println!("{}", serde_json::to_string_pretty(&params)?);
+        return Ok(());
     }
 
-    let output_path = cli.output.unwrap_or_else(|| default_output_path(&cli.input));
-    let mut params = CrtParams::from_preset(cli.preset);
-    if let Some(v) = cli.curvature {
-        params.curvature = v;
-    }
-    if let Some(v) = cli.phosphor_decay {
-        params.phosphor_decay = v;
-    }
-    if let Some(v) = cli.phosphor_blend {
-        params.phosphor_blend = v;
-    }
-    if let Some(v) = cli.aberration {
-        params.aberration = v;
-    }
-    if let Some(v) = cli.ghosting {
-        params.ghosting = v;
-    }
-    if let Some(v) = cli.scanlines {
-        params.scanlines = v;
-    }
-    if let Some(v) = cli.shadow_mask {
-        params.shadow_mask = v;
-    }
-    if let Some(v) = cli.vignette {
-        params.vignette = v;
-    }
-    if let Some(v) = cli.noise {
-        params.noise = v;
-    }
-    if let Some(v) = cli.flicker {
-        params.flicker = v;
-    }
-    if let Some(hex) = &cli.bg_color {
-        params.bg_color = parse_hex_color(hex)?;
-    }
-    if let Some(v) = cli.reference_height {
-        params.reference_height = v;
-    }
-
-    let meta = probe_video(&cli.input)?;
-    let expected_frames = match (cli.duration, cli.start, meta.duration_seconds, meta.frame_count) {
-        (Some(d), _, _, _) => Some((d * meta.fps).round().max(1.0) as u64),
-        (None, Some(s), Some(total), _) => {
-            Some(((total - s).max(0.0) * meta.fps).round().max(1.0) as u64)
-        }
-        _ => meta.frame_count,
+    let Some(input) = cli.input else {
+        bail!("Missing required <INPUT> video file");
     };
+    let output = cli.output.unwrap_or_else(|| default_output_path(&input));
 
-    let mut renderer = CrtRenderer::new(
-        meta.width,
-        meta.height,
-        meta.fps,
+    process_video(&ProcessJob {
+        input,
+        output,
         params,
-        cli.software_gpu,
-    )?;
-
-    if !cli.quiet {
-        eprintln!(
-            "[crt-video] {} ({}x{} @ {:.3} fps) -> {}",
-            cli.input.display(),
-            meta.width,
-            meta.height,
-            meta.fps,
-            output_path.display()
-        );
-        eprintln!("[crt-video] GPU: {}", renderer.adapter_name());
-    }
-
-    let mut decoder = spawn_decoder(&cli.input, cli.start, cli.duration)?;
-    let mut encoder = spawn_encoder(&EncodeConfig {
-        input: &cli.input,
-        output: &output_path,
-        meta: &meta,
         start_seconds: cli.start,
         duration_seconds: cli.duration,
-        encoder: &cli.encoder,
-        encode_preset: &cli.encode_preset,
+        width: cli.width,
+        height: cli.height,
+        fps: cli.fps,
+        encoder: cli.encoder,
+        encode_preset: cli.encode_preset,
         crf: cli.crf,
+        pix_fmt: cli.pix_fmt,
+        hwaccel: cli.hwaccel,
         audio_mode: cli.audio,
+        software_gpu: cli.software_gpu,
+        quiet: cli.quiet,
     })?;
-
-    let mut dec_stdout = decoder
-        .stdout
-        .take()
-        .context("Missing decoder stdout pipe")?;
-    let enc_stdin = encoder
-        .stdin
-        .take()
-        .context("Missing encoder stdin pipe")?;
-    let mut enc_writer = BufWriter::with_capacity(4 * 1024 * 1024, enc_stdin);
-
-    let frame_bytes = meta.width as usize * meta.height as usize * 4;
-    let mut frame_buf = vec![0u8; frame_bytes];
-    let started = Instant::now();
-    let mut frames_rendered: u64 = 0;
-
-    // Double-buffered readback: submit frame N into slot N%2, while reading back frame N-1 from previous slot.
-    let mut prev_slot: Option<usize> = None;
-
-    while read_exact_or_eof(&mut dec_stdout, &mut frame_buf)? {
-        let cur_slot = (frames_rendered % 2) as usize;
-        renderer.submit_frame(&frame_buf, frames_rendered, cur_slot);
-
-        if let Some(ready_slot) = prev_slot {
-            renderer.readback_slot(ready_slot, &mut enc_writer)?;
-        }
-        prev_slot = Some(cur_slot);
-        frames_rendered += 1;
-
-        if !cli.quiet && frames_rendered % 60 == 0 {
-            let elapsed = started.elapsed().as_secs_f64();
-            let speed_fps = frames_rendered as f64 / elapsed.max(0.001);
-            if let Some(total) = expected_frames {
-                let pct = ((frames_rendered as f64 / total as f64) * 100.0).min(100.0);
-                eprint!(
-                    "\r[crt-video] {frames_rendered}/{total} frames ({pct:.0}%) | {speed_fps:.1} fps   "
-                );
-            } else {
-                eprint!("\r[crt-video] {frames_rendered} frames | {speed_fps:.1} fps   ");
-            }
-        }
-    }
-
-    if let Some(last_slot) = prev_slot {
-        renderer.readback_slot(last_slot, &mut enc_writer)?;
-    }
-
-    enc_writer.flush()?;
-    drop(enc_writer);
-
-    let dec_out = decoder.wait_with_output()?;
-    let enc_out = encoder.wait_with_output()?;
-
-    if !dec_out.status.success() {
-        bail!(
-            "ffmpeg decoder failed ({}): {}",
-            dec_out.status,
-            String::from_utf8_lossy(&dec_out.stderr).trim()
-        );
-    }
-    if !enc_out.status.success() {
-        bail!(
-            "ffmpeg encoder failed ({}): {}",
-            enc_out.status,
-            String::from_utf8_lossy(&enc_out.stderr).trim()
-        );
-    }
-
-    if !cli.quiet {
-        let elapsed = started.elapsed().as_secs_f64();
-        let speed_fps = frames_rendered as f64 / elapsed.max(0.001);
-        eprintln!(
-            "\r[crt-video] Done: {frames_rendered} frames in {elapsed:.2}s ({speed_fps:.1} fps) -> {}",
-            output_path.display()
-        );
-    }
 
     Ok(())
 }

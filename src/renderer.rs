@@ -30,14 +30,19 @@ struct CrtUniforms {
     curvature: f32,
     bgcolor: [f32; 3],
     aberration: f32,
+    tint: [f32; 3],
     ghosting: f32,
     scanlines: f32,
+    scanline_density: f32,
+    scanline_speed: f32,
     shadow_mask: f32,
     vignette: f32,
     noise: f32,
     flicker: f32,
+    brightness: f32,
+    black_lift: f32,
     scale_ratio: f32,
-    _pad: f32,
+    _pad: [f32; 2],
 }
 
 pub struct CrtRenderer {
@@ -47,7 +52,13 @@ pub struct CrtRenderer {
     height: u32,
     fps: f64,
     params: CrtParams,
+    scale_ratio: f32,
     adapter_name: String,
+
+    use_phosphor: bool,
+    use_prev_blur: bool,
+    use_softness: bool,
+    use_halation: bool,
 
     unpadded_bytes_per_row: u32,
     padded_bytes_per_row: u32,
@@ -55,17 +66,13 @@ pub struct CrtRenderer {
     backbuffer: wgpu::Texture,
     output_tex: wgpu::Texture,
     output_view: wgpu::TextureView,
-
-    // Double-buffered staging buffers for overlapped GPU shade + CPU pipe write.
     staging: [wgpu::Buffer; 2],
 
     blur_pipeline: wgpu::RenderPipeline,
     mix_pipeline: wgpu::RenderPipeline,
     crt_pipeline: wgpu::RenderPipeline,
-
     crt_uniform_buf: wgpu::Buffer,
 
-    // Pre-built bind groups for both ping-pong phases (phase 0: prev=accum_a, next=accum_b; phase 1: swapped).
     phases: [PhaseBindGroups; 2],
     accum_views: [wgpu::TextureView; 2],
     blur_buf_view: wgpu::TextureView,
@@ -74,20 +81,14 @@ pub struct CrtRenderer {
 }
 
 struct PhaseBindGroups {
-    // 1. blur(prev -> blur_buf, r=1.0)
     blur_prev_h: wgpu::BindGroup,
     blur_prev_v: wgpu::BindGroup,
-    // 2. accumulate(backbuffer, blur_buf -> next)
     accumulate: wgpu::BindGroup,
-    // 3. blend(backbuffer, next -> work[=prev])
     blend: wgpu::BindGroup,
-    // 4. blur(work -> work, r=0.17)
-    blur_work_small_h: wgpu::BindGroup,
-    blur_work_small_v: wgpu::BindGroup,
-    // 5. blur(work -> blur_buf, r=1.0)
-    blur_work_wide_h: wgpu::BindGroup,
-    blur_work_wide_v: wgpu::BindGroup,
-    // 6. crt(work, blur_buf -> output_tex)
+    blur_soft_h: wgpu::BindGroup,
+    blur_soft_v: wgpu::BindGroup,
+    blur_wide_h: wgpu::BindGroup,
+    blur_wide_v: wgpu::BindGroup,
     crt: wgpu::BindGroup,
 }
 
@@ -100,19 +101,18 @@ impl CrtRenderer {
         force_fallback_adapter: bool,
     ) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+            backends: wgpu::Backends::PRIMARY | wgpu::Backends::SECONDARY,
             ..Default::default()
         });
 
         let adapter = pollster::block_on(async {
-            if let Some(a) = instance
+            if let Ok(a) = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: None,
                     force_fallback_adapter,
                 })
                 .await
-                .ok()
             {
                 return Some(a);
             }
@@ -170,14 +170,9 @@ impl CrtRenderer {
             ..Default::default()
         });
 
-        // Pipelines
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blur bgl"),
-            entries: &[
-                tex_entry(0),
-                sampler_entry(1),
-                uniform_entry(2),
-            ],
+            entries: &[tex_entry(0), sampler_entry(1), uniform_entry(2)],
         });
         let mix_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mix bgl"),
@@ -203,7 +198,6 @@ impl CrtRenderer {
         let mix_pipeline = create_pass_pipeline(&device, &shader, &mix_bgl, "fs_max_mix");
         let crt_pipeline = create_pass_pipeline(&device, &shader, &crt_bgl, "fs_crt");
 
-        // Textures (all Rgba8Unorm to match legacy WebGL1 8-bit linear storage)
         let backbuffer = create_texture(
             &device,
             "backbuffer",
@@ -243,12 +237,7 @@ impl CrtRenderer {
                         view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 1.0,
-                            }),
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -260,7 +249,6 @@ impl CrtRenderer {
             queue.submit(Some(enc.finish()));
         }
 
-        // Static uniform buffers
         let scale_ratio = if params.reference_height > 0.0 {
             params.reference_height / height as f32
         } else {
@@ -268,11 +256,16 @@ impl CrtRenderer {
         };
         let blur_scale = 1.0 / scale_ratio;
 
+        let use_phosphor = params.phosphor_decay > 0.0 || params.phosphor_blend > 0.0;
+        let use_prev_blur = use_phosphor && params.blur_radius > 0.0;
+        let use_softness = params.softness_radius > 0.0;
+        let use_halation = params.ghosting > 0.0 && params.blur_radius > 0.0;
+
         let blur_wide_h_u = create_uniform_buf(
             &device,
             "blur wide h",
             &BlurUniforms {
-                blur: [1.0 * blur_scale / width as f32, 0.0],
+                blur: [params.blur_radius * blur_scale / width as f32, 0.0],
                 _pad: [0.0; 2],
             },
         );
@@ -280,23 +273,23 @@ impl CrtRenderer {
             &device,
             "blur wide v",
             &BlurUniforms {
-                blur: [0.0, 1.0 * blur_scale / height as f32],
+                blur: [0.0, params.blur_radius * blur_scale / height as f32],
                 _pad: [0.0; 2],
             },
         );
-        let blur_small_h_u = create_uniform_buf(
+        let blur_soft_h_u = create_uniform_buf(
             &device,
-            "blur small h",
+            "blur soft h",
             &BlurUniforms {
-                blur: [0.17 * blur_scale / width as f32, 0.0],
+                blur: [params.softness_radius * blur_scale / width as f32, 0.0],
                 _pad: [0.0; 2],
             },
         );
-        let blur_small_v_u = create_uniform_buf(
+        let blur_soft_v_u = create_uniform_buf(
             &device,
-            "blur small v",
+            "blur soft v",
             &BlurUniforms {
-                blur: [0.0, 0.17 * blur_scale / height as f32],
+                blur: [0.0, params.softness_radius * blur_scale / height as f32],
                 _pad: [0.0; 2],
             },
         );
@@ -321,27 +314,32 @@ impl CrtRenderer {
         let crt_uniform_buf = create_uniform_buf(
             &device,
             "crt u",
-            &CrtUniforms {
-                resolution: [width as f32, height as f32],
-                time: 0.0,
-                curvature: params.curvature,
-                bgcolor: params.bg_color,
-                aberration: params.aberration,
-                ghosting: params.ghosting,
-                scanlines: params.scanlines,
-                shadow_mask: params.shadow_mask,
-                vignette: params.vignette,
-                noise: params.noise,
-                flicker: params.flicker,
-                scale_ratio,
-                _pad: 0.0,
-            },
+            &build_crt_uniforms(width, height, 0.0, &params, scale_ratio),
         );
 
         let build_phase = |prev_view: &wgpu::TextureView, next_view: &wgpu::TextureView| {
-            // In this phase: `prev_view` is read in step 1, then reused as `work` in steps 3..6,
-            // while `next_view` holds the new accumulation untouched for the next frame.
             let work_view = prev_view;
+            let accum_prev_src = if use_prev_blur {
+                &blur_buf_view
+            } else {
+                prev_view
+            };
+            let soft_input_view = if use_phosphor {
+                work_view
+            } else {
+                &backbuffer_view
+            };
+            let crt_main_view = if use_phosphor || use_softness {
+                work_view
+            } else {
+                &backbuffer_view
+            };
+            let crt_blur_view = if use_halation {
+                &blur_buf_view
+            } else {
+                crt_main_view
+            };
+
             PhaseBindGroups {
                 blur_prev_h: make_blur_bg(&device, &blur_bgl, prev_view, &linear_sampler, &blur_wide_h_u),
                 blur_prev_v: make_blur_bg(&device, &blur_bgl, &blur_tmp_view, &linear_sampler, &blur_wide_v_u),
@@ -350,7 +348,7 @@ impl CrtRenderer {
                     &mix_bgl,
                     &backbuffer_view,
                     &nearest_sampler,
-                    &blur_buf_view,
+                    accum_prev_src,
                     &linear_sampler,
                     &accum_u,
                 ),
@@ -363,21 +361,21 @@ impl CrtRenderer {
                     &linear_sampler,
                     &blend_u,
                 ),
-                blur_work_small_h: make_blur_bg(&device, &blur_bgl, work_view, &linear_sampler, &blur_small_h_u),
-                blur_work_small_v: make_blur_bg(&device, &blur_bgl, &blur_tmp_view, &linear_sampler, &blur_small_v_u),
-                blur_work_wide_h: make_blur_bg(&device, &blur_bgl, work_view, &linear_sampler, &blur_wide_h_u),
-                blur_work_wide_v: make_blur_bg(&device, &blur_bgl, &blur_tmp_view, &linear_sampler, &blur_wide_v_u),
+                blur_soft_h: make_blur_bg(&device, &blur_bgl, soft_input_view, &linear_sampler, &blur_soft_h_u),
+                blur_soft_v: make_blur_bg(&device, &blur_bgl, &blur_tmp_view, &linear_sampler, &blur_soft_v_u),
+                blur_wide_h: make_blur_bg(&device, &blur_bgl, crt_main_view, &linear_sampler, &blur_wide_h_u),
+                blur_wide_v: make_blur_bg(&device, &blur_bgl, &blur_tmp_view, &linear_sampler, &blur_wide_v_u),
                 crt: device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("crt bg"),
                     layout: &crt_bgl,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(work_view),
+                            resource: wgpu::BindingResource::TextureView(crt_main_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&blur_buf_view),
+                            resource: wgpu::BindingResource::TextureView(crt_blur_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
@@ -417,7 +415,12 @@ impl CrtRenderer {
             height,
             fps,
             params,
+            scale_ratio,
             adapter_name,
+            use_phosphor,
+            use_prev_blur,
+            use_softness,
+            use_halation,
             unpadded_bytes_per_row,
             padded_bytes_per_row,
             backbuffer,
@@ -438,6 +441,23 @@ impl CrtRenderer {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    pub fn active_pass_count(&self) -> usize {
+        let mut passes = 1; // final CRT pass
+        if self.use_phosphor {
+            passes += 2; // accumulate + blend
+            if self.use_prev_blur {
+                passes += 2;
+            }
+        }
+        if self.use_softness {
+            passes += 2;
+        }
+        if self.use_halation {
+            passes += 2;
+        }
+        passes
     }
 
     /// Submit GPU work for one input RGBA frame into `staging[slot]`.
@@ -462,27 +482,8 @@ impl CrtRenderer {
             },
         );
 
-        let scale_ratio = if self.params.reference_height > 0.0 {
-            self.params.reference_height / self.height as f32
-        } else {
-            1.0
-        };
-        let time = 1.5 * (frame_index as f64 / self.fps) as f32;
-        let crt_u = CrtUniforms {
-            resolution: [self.width as f32, self.height as f32],
-            time,
-            curvature: self.params.curvature,
-            bgcolor: self.params.bg_color,
-            aberration: self.params.aberration,
-            ghosting: self.params.ghosting,
-            scanlines: self.params.scanlines,
-            shadow_mask: self.params.shadow_mask,
-            vignette: self.params.vignette,
-            noise: self.params.noise,
-            flicker: self.params.flicker,
-            scale_ratio,
-            _pad: 0.0,
-        };
+        let time = self.params.time_scale * (frame_index as f64 / self.fps) as f32;
+        let crt_u = build_crt_uniforms(self.width, self.height, time, &self.params, self.scale_ratio);
         self.queue
             .write_buffer(&self.crt_uniform_buf, 0, bytemuck::bytes_of(&crt_u));
 
@@ -496,28 +497,27 @@ impl CrtRenderer {
                 label: Some("crt frame"),
             });
 
-        // 1. Blur previous accumulation (r = 1.0) -> blur_buf
-        draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_prev_h);
-        draw_pass(&mut enc, &self.blur_buf_view, &self.blur_pipeline, &p.blur_prev_v);
+        if self.use_phosphor {
+            if self.use_prev_blur {
+                draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_prev_h);
+                draw_pass(&mut enc, &self.blur_buf_view, &self.blur_pipeline, &p.blur_prev_v);
+            }
+            draw_pass(&mut enc, next_view, &self.mix_pipeline, &p.accumulate);
+            draw_pass(&mut enc, work_view, &self.mix_pipeline, &p.blend);
+        }
 
-        // 2. Accumulate backbuffer + blurred previous -> next_view (saved for next frame)
-        draw_pass(&mut enc, next_view, &self.mix_pipeline, &p.accumulate);
+        if self.use_softness {
+            draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_soft_h);
+            draw_pass(&mut enc, work_view, &self.blur_pipeline, &p.blur_soft_v);
+        }
 
-        // 3. Blend backbuffer + next_view -> work_view (reusing now-free prev slot; no copy pass needed)
-        draw_pass(&mut enc, work_view, &self.mix_pipeline, &p.blend);
+        if self.use_halation {
+            draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_wide_h);
+            draw_pass(&mut enc, &self.blur_buf_view, &self.blur_pipeline, &p.blur_wide_v);
+        }
 
-        // 4. Slight beam softness blur on work_view (r = 0.17)
-        draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_work_small_h);
-        draw_pass(&mut enc, work_view, &self.blur_pipeline, &p.blur_work_small_v);
-
-        // 5. Full halation blur on work_view (r = 1.0) -> blur_buf
-        draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_work_wide_h);
-        draw_pass(&mut enc, &self.blur_buf_view, &self.blur_pipeline, &p.blur_work_wide_v);
-
-        // 6. Final CRT pass -> output_tex (already top-down)
         draw_pass(&mut enc, &self.output_view, &self.crt_pipeline, &p.crt);
 
-        // 7. Copy output_tex -> staging[slot]
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.output_tex,
@@ -541,11 +541,13 @@ impl CrtRenderer {
         );
 
         self.queue.submit(Some(enc.finish()));
-        self.phase = 1 - self.phase;
+        if self.use_phosphor {
+            self.phase = 1 - self.phase;
+        }
     }
 
-    /// Map `staging[slot]` and stream its tight RGBA rows to `writer`.
-    pub fn readback_slot(&self, slot: usize, writer: &mut impl std::io::Write) -> Result<()> {
+    /// Map `staging[slot]` and copy its tight top-down RGBA bytes into `dst`.
+    pub fn readback_slot_into(&self, slot: usize, dst: &mut [u8]) -> Result<()> {
         let buf = &self.staging[slot];
         let slice = buf.slice(..);
         let (tx, rx) = mpsc::channel();
@@ -560,18 +562,49 @@ impl CrtRenderer {
         {
             let data = slice.get_mapped_range();
             if self.padded_bytes_per_row == self.unpadded_bytes_per_row {
-                writer.write_all(&data)?;
+                dst.copy_from_slice(&data);
             } else {
                 let padded = self.padded_bytes_per_row as usize;
                 let unpadded = self.unpadded_bytes_per_row as usize;
                 for row in 0..self.height as usize {
-                    let start = row * padded;
-                    writer.write_all(&data[start..start + unpadded])?;
+                    let src_start = row * padded;
+                    let dst_start = row * unpadded;
+                    dst[dst_start..dst_start + unpadded]
+                        .copy_from_slice(&data[src_start..src_start + unpadded]);
                 }
             }
         }
         buf.unmap();
         Ok(())
+    }
+}
+
+fn build_crt_uniforms(
+    width: u32,
+    height: u32,
+    time: f32,
+    params: &CrtParams,
+    scale_ratio: f32,
+) -> CrtUniforms {
+    CrtUniforms {
+        resolution: [width as f32, height as f32],
+        time,
+        curvature: params.curvature,
+        bgcolor: params.bg_color,
+        aberration: params.aberration,
+        tint: params.tint,
+        ghosting: params.ghosting,
+        scanlines: params.scanlines,
+        scanline_density: params.scanline_density,
+        scanline_speed: params.scanline_speed,
+        shadow_mask: params.shadow_mask,
+        vignette: params.vignette,
+        noise: params.noise,
+        flicker: params.flicker,
+        brightness: params.brightness,
+        black_lift: params.black_lift,
+        scale_ratio,
+        _pad: [0.0; 2],
     }
 }
 
@@ -775,4 +808,16 @@ fn make_mix_bg(
             },
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_block_sizes_are_16_byte_aligned() {
+        assert_eq!(std::mem::size_of::<BlurUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<MixUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<CrtUniforms>(), 96);
+    }
 }
