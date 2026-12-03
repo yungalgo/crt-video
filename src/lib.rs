@@ -17,6 +17,8 @@ use crate::ffmpeg::{
 use crate::params::CrtParams;
 use crate::renderer::CrtRenderer;
 
+const STDERR_CAP: usize = 16 * 1024;
+
 pub struct ProcessJob {
     pub input: PathBuf,
     pub output: PathBuf,
@@ -46,44 +48,54 @@ pub struct ProcessStats {
     pub active_passes: usize,
 }
 
-fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
+pub fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
             Ok(0) => return Ok(false),
             Ok(n) => filled += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e).context("Failed reading decoded RGBA frame from ffmpeg"),
+            Err(e) => return Err(e).context("Failed reading decoded video frame from ffmpeg"),
         }
     }
     Ok(true)
 }
 
-fn paths_refer_to_same_file(input: &Path, output: &Path) -> bool {
+pub fn paths_refer_to_same_file(input: &Path, output: &Path) -> bool {
     let Ok(canon_in) = fs::canonicalize(input) else {
         return false;
     };
     if let Ok(canon_out) = fs::canonicalize(output) {
         return canon_in == canon_out;
     }
-    let Some(file_name) = output.file_name() else {
+    let Some(name) = output.file_name() else {
         return false;
     };
-    let parent = match output.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    fs::canonicalize(parent)
-        .map(|p| p.join(file_name) == canon_in)
-        .unwrap_or(false)
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::canonicalize(parent).is_ok_and(|p| p.join(name) == canon_in)
 }
 
-fn pix_fmt_requires_even_dimensions(pix_fmt: &str) -> bool {
-    pix_fmt.starts_with("yuv420") || pix_fmt.starts_with("nv12") || pix_fmt.starts_with("nv21")
+fn drain_capped(mut reader: impl Read) -> String {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut tmp) {
+        if n == 0 {
+            break;
+        }
+        if out.len() < STDERR_CAP {
+            let take = n.min(STDERR_CAP - out.len());
+            out.extend_from_slice(&tmp[..take]);
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
 }
 
-/// Process a video through the CRT pass graph using a bounded 3-thread pipeline:
-/// `ffmpeg decode thread -> GPU shader/readback thread -> ffmpeg encode thread`.
+/// Process a video through the CRT pass graph using a bounded 3-thread YUV420p pipeline:
+/// `ffmpeg decode thread -> GPU shader/readback thread (wait_for) -> ffmpeg encode thread`,
+/// with concurrent stderr drain threads to prevent Unix pipe saturation deadlocks.
 pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
     if !job.input.exists() {
         bail!("Input file does not exist: {}", job.input.display());
@@ -95,21 +107,19 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
         );
     }
     job.params.validate()?;
-
-    if let Some(start) = job.start_seconds
-        && (!start.is_finite() || start < 0.0)
+    if let Some(s) = job.start_seconds
+        && (!s.is_finite() || s < 0.0)
     {
-        bail!("Invalid --start value: {start} (must be >= 0)");
+        bail!("Invalid --start value: {s} (must be >= 0)");
     }
-    if let Some(dur) = job.duration_seconds
-        && (!dur.is_finite() || dur <= 0.0)
+    if let Some(d) = job.duration_seconds
+        && (!d.is_finite() || d <= 0.0)
     {
-        bail!("Invalid --duration value: {dur} (must be > 0)");
+        bail!("Invalid --duration value: {d} (must be > 0)");
     }
     if job.width == Some(0) || job.height == Some(0) {
         bail!("--width and --height must be > 0");
     }
-
     if let Some(parent) = job.output.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -118,16 +128,14 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
     }
 
     let meta = probe_video(&job.input)?;
-    let require_even = pix_fmt_requires_even_dimensions(&job.pix_fmt);
-    let (out_w, out_h) =
-        resolve_output_dimensions(meta.width, meta.height, job.width, job.height, require_even);
+    let (out_w, out_h) = resolve_output_dimensions(meta.width, meta.height, job.width, job.height);
     let scale = (out_w != meta.width || out_h != meta.height).then_some((out_w, out_h));
-
     let (out_fps, out_fps_rate) = match job.fps {
         Some(f) if f.is_finite() && f > 0.0 => (f, format!("{f:.6}")),
         Some(f) => bail!("Invalid --fps value: {f}"),
         None => (meta.fps, meta.fps_rate.clone()),
     };
+    let cfr_rate = (job.fps.is_some() || meta.is_vfr).then_some(out_fps_rate.as_str());
 
     let expected_frames = match (
         job.duration_seconds,
@@ -144,20 +152,25 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
         _ => meta.frame_count,
     };
 
-    let mut renderer = CrtRenderer::new(out_w, out_h, out_fps, job.params, job.software_gpu)?;
+    let mut renderer = CrtRenderer::new(
+        out_w,
+        out_h,
+        out_fps,
+        job.params,
+        meta.color,
+        job.software_gpu,
+    )?;
     let adapter_name = renderer.adapter_name().to_string();
     let active_passes = renderer.active_pass_count();
+    let frame_bytes = renderer.yuv_frame_bytes();
 
     if !job.quiet {
         eprintln!(
-            "[crt-video] {} ({}x{} @ {:.3} fps) -> {}",
+            "[crt-video] {} ({out_w}x{out_h} @ {out_fps:.3} fps) -> {}",
             job.input.display(),
-            out_w,
-            out_h,
-            out_fps,
             job.output.display()
         );
-        eprintln!("[crt-video] GPU: {adapter_name} ({active_passes} passes/frame)");
+        eprintln!("[crt-video] GPU: {adapter_name} ({active_passes} passes/frame, native YUV420p)");
     }
 
     let mut decoder = spawn_decoder(&DecodeConfig {
@@ -165,10 +178,9 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
         start_seconds: job.start_seconds,
         duration_seconds: job.duration_seconds,
         scale,
-        fps_override: job.fps,
+        cfr_rate,
         hwaccel: job.hwaccel.as_deref(),
     })?;
-
     let mut encoder = spawn_encoder(&EncodeConfig {
         input: &job.input,
         output: &job.output,
@@ -189,27 +201,33 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
         .stdout
         .take()
         .context("Missing decoder stdout pipe")?;
+    let dec_stderr = decoder
+        .stderr
+        .take()
+        .context("Missing decoder stderr pipe")?;
     let enc_stdin = encoder.stdin.take().context("Missing encoder stdin pipe")?;
+    let enc_stderr = encoder
+        .stderr
+        .take()
+        .context("Missing encoder stderr pipe")?;
 
-    let frame_bytes = out_w as usize * out_h as usize * 4;
     let started = Instant::now();
     let mut frames_rendered: u64 = 0;
-
-    // Bounded buffer pools: 2 recycled input frames + 2 recycled output frames -> flat RAM.
     let (free_in_tx, free_in_rx) = mpsc::sync_channel::<Vec<u8>>(2);
     let (decoded_tx, decoded_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(2);
     let (free_out_tx, free_out_rx) = mpsc::sync_channel::<Vec<u8>>(2);
     let (encoded_tx, encoded_rx) = mpsc::sync_channel::<Vec<u8>>(2);
-
     for _ in 0..2 {
         free_in_tx.send(vec![0u8; frame_bytes]).ok();
         free_out_tx.send(vec![0u8; frame_bytes]).ok();
     }
 
-    let pipeline_result: Result<()> = std::thread::scope(|scope| {
-        // Stage 1: Decode thread reads raw RGBA frames from ffmpeg stdout.
-        let dec_handle = scope.spawn(move || -> Result<()> {
-            let mut idx: u64 = 0;
+    let (pipeline_res, dec_err_msg, enc_err_msg) = std::thread::scope(|scope| {
+        let dec_err_h = scope.spawn(move || drain_capped(dec_stderr));
+        let enc_err_h = scope.spawn(move || drain_capped(enc_stderr));
+
+        let dec_h = scope.spawn(move || -> Result<()> {
+            let mut idx = 0u64;
             while let Ok(mut buf) = free_in_rx.recv() {
                 if !read_exact_or_eof(&mut dec_stdout, &mut buf)? {
                     break;
@@ -222,104 +240,83 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
             Ok(())
         });
 
-        // Stage 3: Encode thread writes shaded RGBA frames into ffmpeg stdin.
-        let enc_handle = scope.spawn(move || -> Result<()> {
-            let mut enc_writer = BufWriter::with_capacity(4 * 1024 * 1024, enc_stdin);
+        let enc_h = scope.spawn(move || -> Result<()> {
+            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, enc_stdin);
             while let Ok(buf) = encoded_rx.recv() {
-                enc_writer
+                writer
                     .write_all(&buf)
-                    .context("Failed writing rendered RGBA frame to ffmpeg")?;
+                    .context("Failed writing rendered YUV420p frame to ffmpeg")?;
                 let _ = free_out_tx.send(buf);
             }
-            enc_writer.flush()?;
+            writer.flush()?;
             Ok(())
         });
 
-        // Stage 2 (Main thread): GPU shader submission + double-buffered staging readback.
         let gpu_res: Result<()> = (|| {
-            let mut prev_slot: Option<usize> = None;
-
-            for (frame_idx, in_buf) in decoded_rx {
-                let cur_slot = (frame_idx % 2) as usize;
-                renderer.submit_frame(&in_buf, frame_idx, cur_slot);
-                let _ = free_in_tx.send(in_buf);
-
-                if let Some(ready_slot) = prev_slot {
+            let mut prev: Option<(usize, wgpu::SubmissionIndex)> = None;
+            let flush_slot =
+                |renderer: &CrtRenderer, slot: usize, sub: wgpu::SubmissionIndex| -> Result<()> {
                     let mut out_buf = free_out_rx
                         .recv()
                         .context("Encoder thread terminated unexpectedly")?;
-                    renderer.readback_slot_into(ready_slot, &mut out_buf)?;
+                    renderer.readback_slot_into(slot, sub, &mut out_buf)?;
                     encoded_tx
                         .send(out_buf)
-                        .context("Encoder channel closed unexpectedly")?;
+                        .context("Encoder channel closed unexpectedly")
+                };
+            for (frame_idx, in_buf) in decoded_rx {
+                let slot = (frame_idx % 2) as usize;
+                let sub = renderer.submit_yuv420(&in_buf, frame_idx, slot);
+                let _ = free_in_tx.send(in_buf);
+                if let Some((prev_slot, prev_sub)) = prev.replace((slot, sub)) {
+                    flush_slot(&renderer, prev_slot, prev_sub)?;
                 }
-                prev_slot = Some(cur_slot);
                 frames_rendered += 1;
 
                 if !job.quiet && frames_rendered.is_multiple_of(60) {
-                    let elapsed = started.elapsed().as_secs_f64();
-                    let speed_fps = frames_rendered as f64 / elapsed.max(0.001);
-                    if let Some(total) = expected_frames {
-                        let pct = ((frames_rendered as f64 / total as f64) * 100.0).min(100.0);
-                        eprint!(
-                            "\r[crt-video] {frames_rendered}/{total} frames ({pct:.0}%) | {speed_fps:.1} fps   "
-                        );
-                    } else {
-                        eprint!("\r[crt-video] {frames_rendered} frames | {speed_fps:.1} fps   ");
+                    let fps = frames_rendered as f64 / started.elapsed().as_secs_f64().max(0.001);
+                    match expected_frames {
+                        Some(t) => eprint!(
+                            "\r[crt-video] {frames_rendered}/{t} frames ({:.0}%) | {fps:.1} fps   ",
+                            ((frames_rendered as f64 / t as f64) * 100.0).min(100.0)
+                        ),
+                        None => eprint!("\r[crt-video] {frames_rendered} frames | {fps:.1} fps   "),
                     }
                 }
             }
-
-            if let Some(last_slot) = prev_slot {
-                let mut out_buf = free_out_rx
-                    .recv()
-                    .context("Encoder thread terminated before final frame")?;
-                renderer.readback_slot_into(last_slot, &mut out_buf)?;
-                encoded_tx
-                    .send(out_buf)
-                    .context("Encoder channel closed before final frame")?;
+            if let Some((last_slot, last_sub)) = prev {
+                flush_slot(&renderer, last_slot, last_sub)?;
             }
             Ok(())
         })();
 
-        // Signal both worker threads to wind down cleanly before joining.
         drop(free_in_tx);
         drop(encoded_tx);
-
-        let dec_res = dec_handle
+        let dec_res = dec_h
             .join()
-            .map_err(|_| anyhow::anyhow!("Decoder thread panicked"))?;
-        let enc_res = enc_handle
+            .map_err(|_| anyhow::anyhow!("Decoder thread panicked"))
+            .and_then(|r| r);
+        let enc_res = enc_h
             .join()
-            .map_err(|_| anyhow::anyhow!("Encoder thread panicked"))?;
-
-        gpu_res?;
-        dec_res?;
-        enc_res?;
-        Ok(())
+            .map_err(|_| anyhow::anyhow!("Encoder thread panicked"))
+            .and_then(|r| r);
+        let dec_err = dec_err_h.join().unwrap_or_default();
+        let enc_err = enc_err_h.join().unwrap_or_default();
+        (gpu_res.and(dec_res).and(enc_res), dec_err, enc_err)
     });
 
-    let dec_out = decoder.wait_with_output()?;
-    let enc_out = encoder.wait_with_output()?;
+    let dec_status = decoder.wait()?;
+    let enc_status = encoder.wait()?;
 
-    // Surface ffmpeg encoder stderr first (an encoder exit causes a secondary BrokenPipe in the decoder).
-    if !enc_out.status.success() {
+    if !enc_status.success() {
         let _ = fs::remove_file(&job.output);
-        bail!(
-            "ffmpeg encoder failed ({}): {}",
-            enc_out.status,
-            String::from_utf8_lossy(&enc_out.stderr).trim()
-        );
+        bail!("ffmpeg encoder failed ({enc_status}): {enc_err_msg}");
     }
-    if !dec_out.status.success() {
+    if !dec_status.success() {
         let _ = fs::remove_file(&job.output);
-        bail!(
-            "ffmpeg decoder failed ({}): {}",
-            dec_out.status,
-            String::from_utf8_lossy(&dec_out.stderr).trim()
-        );
+        bail!("ffmpeg decoder failed ({dec_status}): {dec_err_msg}");
     }
-    if let Err(err) = pipeline_result {
+    if let Err(err) = pipeline_res {
         let _ = fs::remove_file(&job.output);
         return Err(err);
     }
@@ -330,9 +327,9 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
 
     let elapsed = started.elapsed();
     if !job.quiet {
-        let speed_fps = frames_rendered as f64 / elapsed.as_secs_f64().max(0.001);
+        let speed = frames_rendered as f64 / elapsed.as_secs_f64().max(0.001);
         eprintln!(
-            "\r[crt-video] Done: {frames_rendered} frames in {:.2}s ({speed_fps:.1} fps) -> {}",
+            "\r[crt-video] Done: {frames_rendered} frames in {:.2}s ({speed:.1} fps) -> {}",
             elapsed.as_secs_f64(),
             job.output.display()
         );

@@ -5,6 +5,8 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::Deserialize;
 
+use crate::renderer::InputColorSpec;
+
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum AudioMode {
     /// Copy MP4-compatible audio streams losslessly; re-encode others to AAC 192k.
@@ -23,9 +25,11 @@ pub struct VideoMetadata {
     pub height: u32,
     pub fps: f64,
     pub fps_rate: String,
+    pub is_vfr: bool,
     pub frame_count: Option<u64>,
     pub duration_seconds: Option<f64>,
     pub audio_codec: Option<String>,
+    pub color: InputColorSpec,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +48,8 @@ struct ProbeStream {
     r_frame_rate: Option<String>,
     nb_frames: Option<String>,
     duration: Option<String>,
+    color_space: Option<String>,
+    color_range: Option<String>,
     tags: Option<ProbeTags>,
     side_data_list: Option<Vec<ProbeSideData>>,
 }
@@ -72,55 +78,62 @@ fn to_even(v: u32) -> u32 {
     }
 }
 
+pub fn apply_rotation(width: u32, height: u32, degrees: f64) -> (u32, u32) {
+    if !degrees.is_finite() {
+        return (width, height);
+    }
+    let normalized = (degrees.abs().round() as u64) % 360;
+    if normalized == 90 || normalized == 270 {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
 pub fn resolve_output_dimensions(
     src_w: u32,
     src_h: u32,
     req_w: Option<u32>,
     req_h: Option<u32>,
-    require_even: bool,
 ) -> (u32, u32) {
+    let sw = src_w.max(2);
+    let sh = src_h.max(2);
     match (req_w, req_h) {
-        (None, None) => {
-            if require_even {
-                (to_even(src_w), to_even(src_h))
-            } else {
-                (src_w, src_h)
-            }
-        }
+        (None, None) => (to_even(sw), to_even(sh)),
         (Some(w), Some(h)) => (to_even(w), to_even(h)),
         (Some(w), None) => {
             let w = to_even(w);
-            let h = ((src_h as f64 * w as f64) / src_w as f64).round() as u32;
+            let h = ((sh as f64 * w as f64) / sw as f64).round() as u32;
             (w, to_even(h))
         }
         (None, Some(h)) => {
             let h = to_even(h);
-            let w = ((src_w as f64 * h as f64) / src_h as f64).round() as u32;
+            let w = ((sw as f64 * h as f64) / sh as f64).round() as u32;
             (to_even(w), h)
         }
     }
 }
 
-fn parse_frame_rate(raw: Option<&str>) -> (f64, String) {
+pub fn parse_frame_rate(raw: Option<&str>) -> (f64, String) {
     let fallback = (30.0, "30".to_string());
     let Some(rate) = raw else { return fallback };
-    let mut parts = rate.splitn(2, '/');
+    let mut parts = rate.trim().splitn(2, '/');
     let num: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let den: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
     if !num.is_finite() || !den.is_finite() || num <= 0.0 || den <= 0.0 {
         return fallback;
     }
-    let fps_rate = if (den - 1.0).abs() < f64::EPSILON {
-        format!("{}", num as u64)
+    let fps = num / den;
+    let fps_rate = if num.fract() == 0.0 && den.fract() == 0.0 {
+        if (den - 1.0).abs() < f64::EPSILON {
+            format!("{}", num as u64)
+        } else {
+            format!("{}/{}", num as u64, den as u64)
+        }
     } else {
-        format!("{}/{}", num as u64, den as u64)
+        format!("{fps:.6}")
     };
-    (num / den, fps_rate)
-}
-
-fn is_quarter_turn(degrees: f64) -> bool {
-    let normalized = degrees.abs().round() as i64 % 360;
-    normalized == 90 || normalized == 270
+    (fps, fps_rate)
 }
 
 pub fn probe_video(input: &Path) -> Result<VideoMetadata> {
@@ -129,7 +142,7 @@ pub fn probe_video(input: &Path) -> Result<VideoMetadata> {
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,color_space,color_range:stream_tags=rotate:stream_side_data=rotation:format=duration",
             "-of",
             "json",
         ])
@@ -138,71 +151,73 @@ pub fn probe_video(input: &Path) -> Result<VideoMetadata> {
         .context("Failed to execute ffprobe (is ffmpeg installed and on PATH?)")?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ffprobe failed for {}: {}", input.display(), stderr.trim());
+        bail!(
+            "ffprobe failed for {}: {}",
+            input.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
 
     let parsed: ProbeOutput =
         serde_json::from_slice(&output.stdout).context("Failed to parse ffprobe JSON")?;
     let streams = parsed.streams.unwrap_or_default();
-
     let video = streams
         .iter()
         .find(|s| s.codec_type.as_deref() == Some("video"))
         .with_context(|| format!("No video stream found in {}", input.display()))?;
 
-    let raw_w = video.width.context("Video stream missing width")?;
-    let raw_h = video.height.context("Video stream missing height")?;
+    let raw_w = video
+        .width
+        .filter(|&w| w > 0)
+        .context("Video stream missing width")?;
+    let raw_h = video
+        .height
+        .filter(|&h| h > 0)
+        .context("Video stream missing height")?;
     let rotation = video
         .side_data_list
         .as_deref()
         .and_then(|list| list.iter().find_map(|d| d.rotation))
-        .or_else(|| {
-            video
-                .tags
-                .as_ref()
-                .and_then(|t| t.rotate.as_deref())
-                .and_then(|r| r.parse::<f64>().ok())
-        })
+        .or_else(|| video.tags.as_ref()?.rotate.as_deref()?.parse().ok())
         .unwrap_or(0.0);
-    let (width, height) = if is_quarter_turn(rotation) {
-        (raw_h, raw_w)
-    } else {
-        (raw_w, raw_h)
-    };
+    let (width, height) = apply_rotation(raw_w, raw_h, rotation);
 
-    let (fps, fps_rate) = parse_frame_rate(
-        video
-            .avg_frame_rate
-            .as_deref()
-            .filter(|r| *r != "0/0")
-            .or(video.r_frame_rate.as_deref()),
-    );
+    let avg = video.avg_frame_rate.as_deref().filter(|r| *r != "0/0");
+    let real = video.r_frame_rate.as_deref().filter(|r| *r != "0/0");
+    let (fps, fps_rate) = parse_frame_rate(avg.or(real));
+    let (r_fps, _) = parse_frame_rate(real.or(avg));
+    let is_vfr = (fps - r_fps).abs() / fps.max(1.0) > 0.01;
+
     let frame_count = video
         .nb_frames
         .as_deref()
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0);
     let duration_seconds = video
         .duration
         .as_deref()
-        .or_else(|| parsed.format.as_ref().and_then(|f| f.duration.as_deref()))
+        .or_else(|| parsed.format.as_ref()?.duration.as_deref())
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|d| d.is_finite() && *d > 0.0);
-
     let audio_codec = streams
         .iter()
         .find(|s| s.codec_type.as_deref() == Some("audio"))
         .and_then(|s| s.codec_name.clone());
+    let color = InputColorSpec {
+        bt709: video.color_space.as_deref() == Some("bt709"),
+        full_range: video.color_range.as_deref() == Some("pc"),
+    };
 
     Ok(VideoMetadata {
         width,
         height,
         fps,
         fps_rate,
+        is_vfr,
         frame_count,
         duration_seconds,
         audio_codec,
+        color,
     })
 }
 
@@ -211,7 +226,7 @@ pub struct DecodeConfig<'a> {
     pub start_seconds: Option<f64>,
     pub duration_seconds: Option<f64>,
     pub scale: Option<(u32, u32)>,
-    pub fps_override: Option<f64>,
+    pub cfr_rate: Option<&'a str>,
     pub hwaccel: Option<&'a str>,
 }
 
@@ -232,26 +247,25 @@ pub fn spawn_decoder(cfg: &DecodeConfig<'_>) -> Result<Child> {
         cmd.args(["-t", &format!("{dur:.6}")]);
     }
 
-    let mut vf_parts: Vec<String> = Vec::new();
+    let mut vf = Vec::new();
     if let Some((w, h)) = cfg.scale {
-        vf_parts.push(format!("scale={w}:{h}:flags=lanczos"));
+        vf.push(format!("scale={w}:{h}:flags=lanczos"));
     }
-    if let Some(fps) = cfg.fps_override {
-        vf_parts.push(format!("fps={fps:.6}"));
+    if let Some(rate) = cfg.cfr_rate {
+        vf.push(format!("fps={rate}"));
     }
-    if !vf_parts.is_empty() {
-        cmd.args(["-vf", &vf_parts.join(",")]);
+    if !vf.is_empty() {
+        cmd.args(["-vf", &vf.join(",")]);
     }
 
     cmd.args([
-        "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
-    ]);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    cmd.spawn()
-        .context("Failed to spawn ffmpeg decoder (is ffmpeg installed and on PATH?)")
+        "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .context("Failed to spawn ffmpeg decoder (is ffmpeg installed and on PATH?)")
 }
 
 pub struct EncodeConfig<'a> {
@@ -270,10 +284,6 @@ pub struct EncodeConfig<'a> {
     pub audio_mode: AudioMode,
 }
 
-fn is_mp4_copy_compatible_audio(codec: &str) -> bool {
-    matches!(codec, "aac" | "mp3" | "alac" | "ac3" | "eac3")
-}
-
 pub fn spawn_encoder(cfg: &EncodeConfig<'_>) -> Result<Child> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -284,7 +294,7 @@ pub fn spawn_encoder(cfg: &EncodeConfig<'_>) -> Result<Child> {
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "rgba",
+        "yuv420p",
         "-s",
         &format!("{}x{}", cfg.width, cfg.height),
         "-framerate",
@@ -310,42 +320,41 @@ pub fn spawn_encoder(cfg: &EncodeConfig<'_>) -> Result<Child> {
     cmd.args(["-c:v", cfg.encoder]);
     match cfg.encoder {
         "libx264" | "libx265" => {
-            cmd.args(["-preset", cfg.encode_preset, "-crf", &cfg.crf.to_string()]);
+            cmd.args(["-preset", cfg.encode_preset, "-crf", &cfg.crf.to_string()])
         }
-        "h264_videotoolbox" | "hevc_videotoolbox" => {
-            let q = (100i32 - (cfg.crf as i32 * 2)).clamp(20, 95);
-            cmd.args(["-q:v", &q.to_string()]);
-        }
+        "h264_videotoolbox" | "hevc_videotoolbox" => cmd.args([
+            "-q:v",
+            &(100i32 - cfg.crf as i32 * 2).clamp(20, 95).to_string(),
+        ]),
         "h264_nvenc" | "hevc_nvenc" => {
-            cmd.args(["-rc", "vbr", "-cq", &cfg.crf.to_string(), "-b:v", "0"]);
+            cmd.args(["-rc", "vbr", "-cq", &cfg.crf.to_string(), "-b:v", "0"])
         }
-        "h264_vaapi" | "hevc_vaapi" => {
-            cmd.args(["-qp", &cfg.crf.to_string()]);
-        }
-        _ => {}
-    }
+        "h264_vaapi" | "hevc_vaapi" => cmd.args(["-qp", &cfg.crf.to_string()]),
+        _ => &mut cmd,
+    };
 
     cmd.args(["-pix_fmt", cfg.pix_fmt]);
-    let ext = cfg
-        .output
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    if matches!(ext.as_deref(), Some("mp4" | "m4v" | "mov")) {
+    if matches!(
+        cfg.output
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("mp4" | "m4v" | "mov")
+    ) {
         cmd.args(["-movflags", "+faststart"]);
     }
 
     if include_audio {
-        let should_copy = match cfg.audio_mode {
+        let can_copy = cfg
+            .audio_codec
+            .is_some_and(|c| matches!(c, "aac" | "mp3" | "alac" | "ac3" | "eac3"));
+        let copy = match cfg.audio_mode {
             AudioMode::Copy => true,
-            AudioMode::Aac => false,
-            AudioMode::Auto => {
-                cfg.start_seconds.is_none()
-                    && cfg.audio_codec.is_some_and(is_mp4_copy_compatible_audio)
-            }
-            AudioMode::None => false,
+            AudioMode::Aac | AudioMode::None => false,
+            AudioMode::Auto => cfg.start_seconds.is_none() && can_copy,
         };
-        if should_copy {
+        if copy {
             cmd.args(["-c:a", "copy"]);
         } else {
             cmd.args(["-c:a", "aac", "-b:a", "192k"]);
@@ -355,43 +364,10 @@ pub fn spawn_encoder(cfg: &EncodeConfig<'_>) -> Result<Child> {
         }
     }
 
-    cmd.arg(cfg.output);
-    cmd.stdin(Stdio::piped())
+    cmd.arg(cfg.output)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    cmd.spawn().context("Failed to spawn ffmpeg encoder")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_scaled_even_dimensions() {
-        assert_eq!(
-            resolve_output_dimensions(1920, 1080, None, None, true),
-            (1920, 1080)
-        );
-        assert_eq!(
-            resolve_output_dimensions(853, 480, None, None, true),
-            (854, 480)
-        );
-        assert_eq!(
-            resolve_output_dimensions(853, 480, None, None, false),
-            (853, 480)
-        );
-        assert_eq!(
-            resolve_output_dimensions(1920, 1080, Some(640), None, true),
-            (640, 360)
-        );
-        assert_eq!(
-            resolve_output_dimensions(1920, 1080, None, Some(720), true),
-            (1280, 720)
-        );
-        assert_eq!(
-            resolve_output_dimensions(1920, 1080, Some(853), None, true),
-            (854, 480)
-        );
-    }
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn ffmpeg encoder")
 }

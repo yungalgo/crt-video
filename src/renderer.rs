@@ -1,30 +1,38 @@
 use std::sync::mpsc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bytemuck::{Pod, Zeroable};
 
 use crate::params::CrtParams;
 
 const SHADER_SOURCE: &str = include_str!("shaders.wgsl");
 
+/// Exact coefficient converting separable 9-tap Gaussian radius `r <= 0.25` to 4-tap 2D bilinear offset:
+/// `p = r * (w1 + 2*w2 + 3*w3 + 4*w4)`, offset = `2 * p`.
+pub const SOFT2D_OFFSET_FACTOR: f32 = (2.0_f64
+    * (0.1945945946 + 2.0 * 0.1216216216 + 3.0 * 0.0540540541 + 4.0 * 0.0162162162))
+    as f32;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BlurUniforms {
-    blur: [f32; 2],
+    step: [f32; 2],
     _pad: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct MixUniforms {
-    modulate: f32,
-    factor: f32,
-    _pad: [f32; 2],
+struct AccumUniforms {
+    blur_v: [f32; 2],
+    decay: f32,
+    blend: f32,
+    color_flags: u32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct CrtUniforms {
+pub struct CrtUniforms {
     resolution: [f32; 2],
     time: f32,
     curvature: f32,
@@ -45,6 +53,27 @@ struct CrtUniforms {
     _pad: [f32; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PackUniforms {
+    width: u32,
+    height: u32,
+    y_size: u32,
+    uv_size: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputColorSpec {
+    pub bt709: bool,
+    pub full_range: bool,
+}
+
+struct RenderStep {
+    pipeline: usize,
+    targets: [Option<wgpu::TextureView>; 2],
+    bg: wgpu::BindGroup,
+}
+
 pub struct CrtRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -54,42 +83,20 @@ pub struct CrtRenderer {
     params: CrtParams,
     scale_ratio: f32,
     adapter_name: String,
-
     use_phosphor: bool,
-    use_prev_blur: bool,
-    use_softness: bool,
-    use_halation: bool,
-
-    unpadded_bytes_per_row: u32,
-    padded_bytes_per_row: u32,
-
-    backbuffer: wgpu::Texture,
-    output_tex: wgpu::Texture,
-    output_view: wgpu::TextureView,
+    yuv_bytes: usize,
+    pack_words: u32,
+    y_tex: wgpu::Texture,
+    u_tex: wgpu::Texture,
+    v_tex: wgpu::Texture,
+    pack_buf: wgpu::Buffer,
     staging: [wgpu::Buffer; 2],
-
-    blur_pipeline: wgpu::RenderPipeline,
-    mix_pipeline: wgpu::RenderPipeline,
-    crt_pipeline: wgpu::RenderPipeline,
+    pipelines: [wgpu::RenderPipeline; 4], // 0: blur, 1: soft2d, 2: accum_blend, 3: crt
+    pack_pipeline: wgpu::ComputePipeline,
+    pack_bg: wgpu::BindGroup,
     crt_uniform_buf: wgpu::Buffer,
-
-    phases: [PhaseBindGroups; 2],
-    accum_views: [wgpu::TextureView; 2],
-    blur_buf_view: wgpu::TextureView,
-    blur_tmp_view: wgpu::TextureView,
+    phases: [Vec<RenderStep>; 2],
     phase: usize,
-}
-
-struct PhaseBindGroups {
-    blur_prev_h: wgpu::BindGroup,
-    blur_prev_v: wgpu::BindGroup,
-    accumulate: wgpu::BindGroup,
-    blend: wgpu::BindGroup,
-    blur_soft_h: wgpu::BindGroup,
-    blur_soft_v: wgpu::BindGroup,
-    blur_wide_h: wgpu::BindGroup,
-    blur_wide_v: wgpu::BindGroup,
-    crt: wgpu::BindGroup,
 }
 
 impl CrtRenderer {
@@ -98,43 +105,53 @@ impl CrtRenderer {
         height: u32,
         fps: f64,
         params: CrtParams,
+        color: InputColorSpec,
         force_fallback_adapter: bool,
     ) -> Result<Self> {
+        params.validate()?;
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("Dimensions must be even and >= 2 (got {width}x{height})");
+        }
+        if !fps.is_finite() || fps <= 0.0 {
+            bail!("FPS must be finite and > 0 (got {fps})");
+        }
+
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY | wgpu::Backends::SECONDARY,
             ..Default::default()
         });
-
         let adapter = pollster::block_on(async {
-            if let Ok(a) = instance
+            let primary = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: None,
                     force_fallback_adapter,
                 })
                 .await
-            {
-                return Some(a);
+                .ok();
+            if primary.is_some() || force_fallback_adapter {
+                return primary;
             }
-            if !force_fallback_adapter {
-                return instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::LowPower,
-                        compatible_surface: None,
-                        force_fallback_adapter: true,
-                    })
-                    .await
-                    .ok();
-            }
-            None
+            instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                })
+                .await
+                .ok()
         })
         .context("No suitable wgpu adapter found (neither hardware GPU nor software fallback)")?;
 
+        let max_dim = adapter.limits().max_texture_dimension_2d;
+        if width > max_dim || height > max_dim {
+            bail!("Dimensions {width}x{height} exceed GPU max texture size {max_dim}");
+        }
+
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
-
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("crt-video device"),
+            label: Some("crt-video"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -146,108 +163,50 @@ impl CrtRenderer {
             label: Some("crt shaders"),
             source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
-
-        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("nearest"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
+        let nearest = make_sampler(&device, wgpu::FilterMode::Nearest);
+        let linear = make_sampler(&device, wgpu::FilterMode::Linear);
+        let pipelines = [
+            make_render_pipeline(&device, &shader, "fs_blur", 1),
+            make_render_pipeline(&device, &shader, "fs_soft2d", 1),
+            make_render_pipeline(&device, &shader, "fs_accum_blend", 2),
+            make_render_pipeline(&device, &shader, "fs_crt", 1),
+        ];
+        let pack_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_pack_yuv420"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("cs_pack_yuv420"),
+            compilation_options: Default::default(),
+            cache: None,
         });
 
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("linear"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-
-        let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("blur bgl"),
-            entries: &[tex_entry(0), sampler_entry(1), uniform_entry(2)],
-        });
-        let mix_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("mix bgl"),
-            entries: &[
-                tex_entry(0),
-                sampler_entry(1),
-                tex_entry(2),
-                sampler_entry(3),
-                uniform_entry(4),
-            ],
-        });
-        let crt_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("crt bgl"),
-            entries: &[
-                tex_entry(0),
-                tex_entry(1),
-                sampler_entry(2),
-                uniform_entry(3),
-            ],
-        });
-
-        let blur_pipeline = create_pass_pipeline(&device, &shader, &blur_bgl, "fs_blur");
-        let mix_pipeline = create_pass_pipeline(&device, &shader, &mix_bgl, "fs_max_mix");
-        let crt_pipeline = create_pass_pipeline(&device, &shader, &crt_bgl, "fs_crt");
-
-        let backbuffer = create_texture(
-            &device,
-            "backbuffer",
-            width,
-            height,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        let in_use = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let fbo_use = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let r8 = wgpu::TextureFormat::R8Unorm;
+        let rgba8 = wgpu::TextureFormat::Rgba8Unorm;
+        let y_tex = make_tex(&device, width, height, r8, in_use);
+        let u_tex = make_tex(&device, width / 2, height / 2, r8, in_use);
+        let v_tex = make_tex(&device, width / 2, height / 2, r8, in_use);
+        let fbos: Vec<_> = (0..6)
+            .map(|_| make_tex(&device, width, height, rgba8, fbo_use))
+            .collect();
+        let views: Vec<_> = fbos
+            .iter()
+            .map(|t| t.create_view(&Default::default()))
+            .collect();
+        let (acc0, acc1, work, blur_buf, blur_tmp, output) = (
+            &views[0], &views[1], &views[2], &views[3], &views[4], &views[5],
         );
-        let backbuffer_view = backbuffer.create_view(&Default::default());
+        let [yv, uv, vv] = [&y_tex, &u_tex, &v_tex].map(|t| t.create_view(&Default::default()));
 
-        let fbo_usage =
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let accum_a = create_texture(&device, "accum_a", width, height, fbo_usage);
-        let accum_b = create_texture(&device, "accum_b", width, height, fbo_usage);
-        let blur_buf = create_texture(&device, "blur_buf", width, height, fbo_usage);
-        let blur_tmp = create_texture(&device, "blur_tmp", width, height, fbo_usage);
-
-        let accum_a_view = accum_a.create_view(&Default::default());
-        let accum_b_view = accum_b.create_view(&Default::default());
-        let blur_buf_view = blur_buf.create_view(&Default::default());
-        let blur_tmp_view = blur_tmp.create_view(&Default::default());
-
-        let output_tex = create_texture(
-            &device,
-            "output",
-            width,
-            height,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let output_view = output_tex.create_view(&Default::default());
-
-        // Clear persistent FBOs to opaque black once (matches legacy init).
-        {
-            let mut enc = device.create_command_encoder(&Default::default());
-            for view in [&accum_a_view, &accum_b_view, &blur_buf_view, &blur_tmp_view] {
-                let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("clear fbo"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-            }
-            queue.submit(Some(enc.finish()));
+        let mut enc = device.create_command_encoder(&Default::default());
+        for view in [acc0, acc1, blur_buf, blur_tmp] {
+            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(clear_att(view))],
+                ..Default::default()
+            });
         }
+        queue.submit(Some(enc.finish()));
 
         let scale_ratio = if params.reference_height > 0.0 {
             params.reference_height / height as f32
@@ -255,194 +214,162 @@ impl CrtRenderer {
             1.0
         };
         let blur_scale = 1.0 / scale_ratio;
-
         let use_phosphor = params.phosphor_decay > 0.0 || params.phosphor_blend > 0.0;
         let use_prev_blur = use_phosphor && params.blur_radius > 0.0;
-        let use_softness = params.softness_radius > 0.0;
+        let eff_soft = params.softness_radius * blur_scale;
         let use_halation = params.ghosting > 0.0 && params.blur_radius > 0.0;
 
-        let blur_wide_h_u = create_uniform_buf(
-            &device,
-            "blur wide h",
-            &BlurUniforms {
-                blur: [params.blur_radius * blur_scale / width as f32, 0.0],
-                _pad: [0.0; 2],
-            },
-        );
-        let blur_wide_v_u = create_uniform_buf(
-            &device,
-            "blur wide v",
-            &BlurUniforms {
-                blur: [0.0, params.blur_radius * blur_scale / height as f32],
-                _pad: [0.0; 2],
-            },
-        );
-        let blur_soft_h_u = create_uniform_buf(
-            &device,
-            "blur soft h",
-            &BlurUniforms {
-                blur: [params.softness_radius * blur_scale / width as f32, 0.0],
-                _pad: [0.0; 2],
-            },
-        );
-        let blur_soft_v_u = create_uniform_buf(
-            &device,
-            "blur soft v",
-            &BlurUniforms {
-                blur: [0.0, params.softness_radius * blur_scale / height as f32],
-                _pad: [0.0; 2],
-            },
-        );
-        let accum_u = create_uniform_buf(
-            &device,
-            "accum u",
-            &MixUniforms {
-                modulate: 1.0,
-                factor: params.phosphor_decay,
-                _pad: [0.0; 2],
-            },
-        );
-        let blend_u = create_uniform_buf(
-            &device,
-            "blend u",
-            &MixUniforms {
-                modulate: 1.0,
-                factor: params.phosphor_blend,
-                _pad: [0.0; 2],
-            },
-        );
-        let crt_uniform_buf = create_uniform_buf(
-            &device,
-            "crt u",
-            &build_crt_uniforms(width, height, 0.0, &params, scale_ratio),
-        );
-
-        let build_phase = |prev_view: &wgpu::TextureView, next_view: &wgpu::TextureView| {
-            let work_view = prev_view;
-            let accum_prev_src = if use_prev_blur {
-                &blur_buf_view
-            } else {
-                prev_view
-            };
-            let soft_input_view = if use_phosphor {
-                work_view
-            } else {
-                &backbuffer_view
-            };
-            let crt_main_view = if use_phosphor || use_softness {
-                work_view
-            } else {
-                &backbuffer_view
-            };
-            let crt_blur_view = if use_halation {
-                &blur_buf_view
-            } else {
-                crt_main_view
-            };
-
-            PhaseBindGroups {
-                blur_prev_h: make_blur_bg(
-                    &device,
-                    &blur_bgl,
-                    prev_view,
-                    &linear_sampler,
-                    &blur_wide_h_u,
-                ),
-                blur_prev_v: make_blur_bg(
-                    &device,
-                    &blur_bgl,
-                    &blur_tmp_view,
-                    &linear_sampler,
-                    &blur_wide_v_u,
-                ),
-                accumulate: make_mix_bg(
-                    &device,
-                    &mix_bgl,
-                    &backbuffer_view,
-                    &nearest_sampler,
-                    accum_prev_src,
-                    &linear_sampler,
-                    &accum_u,
-                ),
-                blend: make_mix_bg(
-                    &device,
-                    &mix_bgl,
-                    &backbuffer_view,
-                    &nearest_sampler,
-                    next_view,
-                    &linear_sampler,
-                    &blend_u,
-                ),
-                blur_soft_h: make_blur_bg(
-                    &device,
-                    &blur_bgl,
-                    soft_input_view,
-                    &linear_sampler,
-                    &blur_soft_h_u,
-                ),
-                blur_soft_v: make_blur_bg(
-                    &device,
-                    &blur_bgl,
-                    &blur_tmp_view,
-                    &linear_sampler,
-                    &blur_soft_v_u,
-                ),
-                blur_wide_h: make_blur_bg(
-                    &device,
-                    &blur_bgl,
-                    crt_main_view,
-                    &linear_sampler,
-                    &blur_wide_h_u,
-                ),
-                blur_wide_v: make_blur_bg(
-                    &device,
-                    &blur_bgl,
-                    &blur_tmp_view,
-                    &linear_sampler,
-                    &blur_wide_v_u,
-                ),
-                crt: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("crt bg"),
-                    layout: &crt_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(crt_main_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(crt_blur_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&linear_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: crt_uniform_buf.as_entire_binding(),
-                        },
-                    ],
-                }),
-            }
+        let blur_u = |x: f32, y: f32| {
+            make_ubuf(
+                &device,
+                &BlurUniforms {
+                    step: [x, y],
+                    _pad: [0.0; 2],
+                },
+            )
         };
+        let (wf, hf) = (width as f32, height as f32);
+        let wide_h = blur_u(params.blur_radius * blur_scale / wf, 0.0);
+        let wide_v = blur_u(0.0, params.blur_radius * blur_scale / hf);
+        let soft2d_u = blur_u(
+            eff_soft * SOFT2D_OFFSET_FACTOR / wf,
+            eff_soft * SOFT2D_OFFSET_FACTOR / hf,
+        );
+        let soft_h = blur_u(eff_soft / wf, 0.0);
+        let soft_v = blur_u(0.0, eff_soft / hf);
+        let accum_u = make_ubuf(
+            &device,
+            &AccumUniforms {
+                blur_v: [0.0, params.blur_radius * blur_scale / hf],
+                decay: params.phosphor_decay,
+                blend: params.phosphor_blend,
+                color_flags: (color.bt709 as u32)
+                    | ((color.full_range as u32) << 1)
+                    | ((use_prev_blur as u32) << 2),
+                _pad: [0; 3],
+            },
+        );
+        let crt_uniform_buf = make_ubuf(
+            &device,
+            &crt_uniforms(width, height, 0.0, &params, scale_ratio),
+        );
 
-        let phase0 = build_phase(&accum_a_view, &accum_b_view);
-        let phase1 = build_phase(&accum_b_view, &accum_a_view);
-
-        let unpadded_bytes_per_row = width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let staging_size = padded_bytes_per_row as u64 * height as u64;
-
-        let make_staging = |label| {
+        let y_size = width * height;
+        let uv_size = (width / 2) * (height / 2);
+        let yuv_bytes = (y_size + 2 * uv_size) as usize;
+        let pack_words = yuv_bytes.div_ceil(4) as u32;
+        let pack_bytes = pack_words as u64 * 4;
+        let pack_u = make_ubuf(
+            &device,
+            &PackUniforms {
+                width,
+                height,
+                y_size,
+                uv_size,
+            },
+        );
+        let pack_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pack_buf"),
+            size: pack_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging = [0, 1].map(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: staging_size,
+                label: Some("staging"),
+                size: pack_bytes,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             })
+        });
+
+        use wgpu::BindingResource as Res;
+        let bgls = [0, 1, 2, 3].map(|i| pipelines[i].get_bind_group_layout(0));
+        let blur_step = |pipe: usize,
+                         src: &wgpu::TextureView,
+                         dst: &wgpu::TextureView,
+                         u: &wgpu::Buffer| RenderStep {
+            pipeline: pipe,
+            targets: [Some(dst.clone()), None],
+            bg: make_bg(
+                &device,
+                &bgls[pipe],
+                &[
+                    Res::TextureView(src),
+                    Res::Sampler(&linear),
+                    u.as_entire_binding(),
+                ],
+            ),
         };
-        let staging = [make_staging("staging 0"), make_staging("staging 1")];
+
+        let phases = [0usize, 1].map(|p| {
+            let (prev_acc, next_acc) = if p == 0 { (acc0, acc1) } else { (acc1, acc0) };
+            let mut steps = Vec::with_capacity(7);
+            if use_prev_blur {
+                steps.push(blur_step(0, prev_acc, blur_tmp, &wide_h));
+            }
+            let prev_src = if use_prev_blur { blur_tmp } else { prev_acc };
+            steps.push(RenderStep {
+                pipeline: 2,
+                targets: [Some(next_acc.clone()), Some(work.clone())],
+                bg: make_bg(
+                    &device,
+                    &bgls[2],
+                    &[
+                        Res::TextureView(&yv),
+                        Res::TextureView(&uv),
+                        Res::TextureView(&vv),
+                        Res::TextureView(prev_src),
+                        Res::Sampler(&nearest),
+                        Res::Sampler(&linear),
+                        accum_u.as_entire_binding(),
+                    ],
+                ),
+            });
+            let (main_v, wide_tmp) = if eff_soft <= 0.0 {
+                (work, blur_tmp)
+            } else if eff_soft <= 0.25 {
+                steps.push(blur_step(1, work, blur_tmp, &soft2d_u));
+                (blur_tmp, work)
+            } else {
+                steps.push(blur_step(0, work, blur_buf, &soft_h));
+                steps.push(blur_step(0, blur_buf, blur_tmp, &soft_v));
+                (blur_tmp, work)
+            };
+            let crt_blur = if use_halation {
+                steps.push(blur_step(0, main_v, wide_tmp, &wide_h));
+                steps.push(blur_step(0, wide_tmp, blur_buf, &wide_v));
+                blur_buf
+            } else {
+                main_v
+            };
+            steps.push(RenderStep {
+                pipeline: 3,
+                targets: [Some(output.clone()), None],
+                bg: make_bg(
+                    &device,
+                    &bgls[3],
+                    &[
+                        Res::TextureView(main_v),
+                        Res::TextureView(crt_blur),
+                        Res::Sampler(&linear),
+                        crt_uniform_buf.as_entire_binding(),
+                    ],
+                ),
+            });
+            steps
+        });
+
+        let pack_bg = make_bg(
+            &device,
+            &pack_pipeline.get_bind_group_layout(0),
+            &[
+                Res::TextureView(output),
+                Res::Sampler(&linear),
+                pack_buf.as_entire_binding(),
+                pack_u.as_entire_binding(),
+            ],
+        );
 
         Ok(Self {
             device,
@@ -454,23 +381,18 @@ impl CrtRenderer {
             scale_ratio,
             adapter_name,
             use_phosphor,
-            use_prev_blur,
-            use_softness,
-            use_halation,
-            unpadded_bytes_per_row,
-            padded_bytes_per_row,
-            backbuffer,
-            output_tex,
-            output_view,
+            yuv_bytes,
+            pack_words,
+            y_tex,
+            u_tex,
+            v_tex,
+            pack_buf,
             staging,
-            blur_pipeline,
-            mix_pipeline,
-            crt_pipeline,
+            pipelines,
+            pack_pipeline,
+            pack_bg,
             crt_uniform_buf,
-            phases: [phase0, phase1],
-            accum_views: [accum_a_view, accum_b_view],
-            blur_buf_view,
-            blur_tmp_view,
+            phases,
             phase: 0,
         })
     }
@@ -479,47 +401,43 @@ impl CrtRenderer {
         &self.adapter_name
     }
 
-    pub fn active_pass_count(&self) -> usize {
-        let mut passes = 1; // final CRT pass
-        if self.use_phosphor {
-            passes += 2; // accumulate + blend
-            if self.use_prev_blur {
-                passes += 2;
-            }
-        }
-        if self.use_softness {
-            passes += 2;
-        }
-        if self.use_halation {
-            passes += 2;
-        }
-        passes
+    pub fn yuv_frame_bytes(&self) -> usize {
+        self.yuv_bytes
     }
 
-    /// Submit GPU work for one input RGBA frame into `staging[slot]`.
-    pub fn submit_frame(&mut self, rgba: &[u8], frame_index: u64, slot: usize) {
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.backbuffer,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(self.unpadded_bytes_per_row),
-                rows_per_image: Some(self.height),
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
+    pub fn active_pass_count(&self) -> usize {
+        self.phases[0].len()
+    }
+
+    /// Upload a tightly packed YUV420p frame and submit GPU work into `staging[slot]`.
+    pub fn submit_yuv420(
+        &mut self,
+        yuv: &[u8],
+        frame_index: u64,
+        slot: usize,
+    ) -> wgpu::SubmissionIndex {
+        let y_len = (self.width * self.height) as usize;
+        let uv_len = ((self.width / 2) * (self.height / 2)) as usize;
+        for (tex, w, h, data) in [
+            (&self.y_tex, self.width, self.height, &yuv[..y_len]),
+            (
+                &self.u_tex,
+                self.width / 2,
+                self.height / 2,
+                &yuv[y_len..y_len + uv_len],
+            ),
+            (
+                &self.v_tex,
+                self.width / 2,
+                self.height / 2,
+                &yuv[y_len + uv_len..self.yuv_bytes],
+            ),
+        ] {
+            write_plane(&self.queue, tex, w, h, data);
+        }
 
         let time = self.params.time_scale * (frame_index as f64 / self.fps) as f32;
-        let crt_u = build_crt_uniforms(
+        let u = crt_uniforms(
             self.width,
             self.height,
             time,
@@ -527,194 +445,127 @@ impl CrtRenderer {
             self.scale_ratio,
         );
         self.queue
-            .write_buffer(&self.crt_uniform_buf, 0, bytemuck::bytes_of(&crt_u));
+            .write_buffer(&self.crt_uniform_buf, 0, bytemuck::bytes_of(&u));
 
-        let p = &self.phases[self.phase];
-        let work_view = &self.accum_views[self.phase];
-        let next_view = &self.accum_views[1 - self.phase];
-
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("crt frame"),
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for step in &self.phases[self.phase] {
+            let atts = [
+                step.targets[0].as_ref().map(clear_att),
+                step.targets[1].as_ref().map(clear_att),
+            ];
+            let n = if step.targets[1].is_some() { 2 } else { 1 };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &atts[..n],
+                ..Default::default()
             });
-
-        if self.use_phosphor {
-            if self.use_prev_blur {
-                draw_pass(
-                    &mut enc,
-                    &self.blur_tmp_view,
-                    &self.blur_pipeline,
-                    &p.blur_prev_h,
-                );
-                draw_pass(
-                    &mut enc,
-                    &self.blur_buf_view,
-                    &self.blur_pipeline,
-                    &p.blur_prev_v,
-                );
-            }
-            draw_pass(&mut enc, next_view, &self.mix_pipeline, &p.accumulate);
-            draw_pass(&mut enc, work_view, &self.mix_pipeline, &p.blend);
+            pass.set_pipeline(&self.pipelines[step.pipeline]);
+            pass.set_bind_group(0, &step.bg, &[]);
+            pass.draw(0..3, 0..1);
         }
-
-        if self.use_softness {
-            draw_pass(
-                &mut enc,
-                &self.blur_tmp_view,
-                &self.blur_pipeline,
-                &p.blur_soft_h,
-            );
-            draw_pass(&mut enc, work_view, &self.blur_pipeline, &p.blur_soft_v);
+        {
+            let mut cpass = enc.begin_compute_pass(&Default::default());
+            cpass.set_pipeline(&self.pack_pipeline);
+            cpass.set_bind_group(0, &self.pack_bg, &[]);
+            cpass.dispatch_workgroups(self.pack_words.div_ceil(256), 1, 1);
         }
-
-        if self.use_halation {
-            draw_pass(
-                &mut enc,
-                &self.blur_tmp_view,
-                &self.blur_pipeline,
-                &p.blur_wide_h,
-            );
-            draw_pass(
-                &mut enc,
-                &self.blur_buf_view,
-                &self.blur_pipeline,
-                &p.blur_wide_v,
-            );
-        }
-
-        draw_pass(&mut enc, &self.output_view, &self.crt_pipeline, &p.crt);
-
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.output_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.staging[slot],
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded_bytes_per_row),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
+        enc.copy_buffer_to_buffer(
+            &self.pack_buf,
+            0,
+            &self.staging[slot],
+            0,
+            self.pack_words as u64 * 4,
         );
 
-        self.queue.submit(Some(enc.finish()));
+        let sub = self.queue.submit(Some(enc.finish()));
         if self.use_phosphor {
             self.phase = 1 - self.phase;
         }
+        sub
     }
 
-    /// Map `staging[slot]` and copy its tight top-down RGBA bytes into `dst`.
-    pub fn readback_slot_into(&self, slot: usize, dst: &mut [u8]) -> Result<()> {
+    /// Wait strictly for `sub` (letting the next frame overlap on the GPU) and copy packed YUV420p into `dst`.
+    pub fn readback_slot_into(
+        &self,
+        slot: usize,
+        sub: wgpu::SubmissionIndex,
+        dst: &mut [u8],
+    ) -> Result<()> {
         let buf = &self.staging[slot];
         let slice = buf.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = self.device.poll(wgpu::PollType::wait());
+        self.device
+            .poll(wgpu::PollType::wait_for(sub))
+            .context("GPU poll failed during frame readback")?;
         rx.recv()
             .context("GPU readback channel closed")?
             .context("Failed to map GPU staging buffer")?;
-
-        {
-            let data = slice.get_mapped_range();
-            if self.padded_bytes_per_row == self.unpadded_bytes_per_row {
-                dst.copy_from_slice(&data);
-            } else {
-                let padded = self.padded_bytes_per_row as usize;
-                let unpadded = self.unpadded_bytes_per_row as usize;
-                for row in 0..self.height as usize {
-                    let src_start = row * padded;
-                    let dst_start = row * unpadded;
-                    dst[dst_start..dst_start + unpadded]
-                        .copy_from_slice(&data[src_start..src_start + unpadded]);
-                }
-            }
-        }
+        dst[..self.yuv_bytes].copy_from_slice(&slice.get_mapped_range()[..self.yuv_bytes]);
         buf.unmap();
         Ok(())
     }
 }
 
-fn build_crt_uniforms(
+fn crt_uniforms(
     width: u32,
     height: u32,
     time: f32,
-    params: &CrtParams,
+    p: &CrtParams,
     scale_ratio: f32,
 ) -> CrtUniforms {
     CrtUniforms {
         resolution: [width as f32, height as f32],
         time,
-        curvature: params.curvature,
-        bgcolor: params.bg_color,
-        aberration: params.aberration,
-        tint: params.tint,
-        ghosting: params.ghosting,
-        scanlines: params.scanlines,
-        scanline_density: params.scanline_density,
-        scanline_speed: params.scanline_speed,
-        shadow_mask: params.shadow_mask,
-        vignette: params.vignette,
-        noise: params.noise,
-        flicker: params.flicker,
-        brightness: params.brightness,
-        black_lift: params.black_lift,
+        curvature: p.curvature,
+        bgcolor: p.bg_color,
+        aberration: p.aberration,
+        tint: p.tint,
+        ghosting: p.ghosting,
+        scanlines: p.scanlines,
+        scanline_density: p.scanline_density,
+        scanline_speed: p.scanline_speed,
+        shadow_mask: p.shadow_mask,
+        vignette: p.vignette,
+        noise: p.noise,
+        flicker: p.flicker,
+        brightness: p.brightness,
+        black_lift: p.black_lift,
         scale_ratio,
         _pad: [0.0; 2],
     }
 }
 
-fn draw_pass(
-    enc: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
-) {
-    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: None,
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: target,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..3, 0..1);
+fn clear_att(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            store: wgpu::StoreOp::Store,
+        },
+    }
 }
 
-fn create_pass_pipeline(
+fn make_render_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
-    bgl: &wgpu::BindGroupLayout,
     fs_entry: &str,
+    target_count: usize,
 ) -> wgpu::RenderPipeline {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(fs_entry),
-        bind_group_layouts: &[bgl],
-        push_constant_ranges: &[],
-    });
-
+    let targets: Vec<_> = (0..target_count)
+        .map(|_| {
+            Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        })
+        .collect();
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fs_entry),
-        layout: Some(&layout),
+        layout: None,
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_fullscreen"),
@@ -724,17 +575,10 @@ fn create_pass_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fs_entry),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &targets,
             compilation_options: Default::default(),
         }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
+        primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
@@ -742,15 +586,43 @@ fn create_pass_pipeline(
     })
 }
 
-fn create_texture(
+fn make_bg(
     device: &wgpu::Device,
-    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    resources: &[wgpu::BindingResource<'_>],
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = resources
+        .iter()
+        .enumerate()
+        .map(|(i, r)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: r.clone(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &entries,
+    })
+}
+
+fn make_sampler(device: &wgpu::Device, filter: wgpu::FilterMode) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: filter,
+        min_filter: filter,
+        ..Default::default()
+    })
+}
+
+fn make_tex(
+    device: &wgpu::Device,
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
+        label: None,
         size: wgpu::Extent3d {
             width,
             height,
@@ -759,16 +631,16 @@ fn create_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage,
         view_formats: &[],
     })
 }
 
-fn create_uniform_buf<T: Pod>(device: &wgpu::Device, label: &str, data: &T) -> wgpu::Buffer {
+fn make_ubuf<T: Pod>(device: &wgpu::Device, data: &T) -> wgpu::Buffer {
     let bytes = bytemuck::bytes_of(data);
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
+        label: None,
         size: bytes.len() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: true,
@@ -778,113 +650,24 @@ fn create_uniform_buf<T: Pod>(device: &wgpu::Device, label: &str, data: &T) -> w
     buf
 }
 
-fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
+fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height: u32, data: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
         },
-        count: None,
-    }
-}
-
-fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        count: None,
-    }
-}
-
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width),
+            rows_per_image: Some(height),
         },
-        count: None,
-    }
-}
-
-fn make_blur_bg(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    tex: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
-    uniform: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("blur bg"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(tex),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: uniform.as_entire_binding(),
-            },
-        ],
-    })
-}
-
-fn make_mix_bg(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    tex0: &wgpu::TextureView,
-    samp0: &wgpu::Sampler,
-    tex1: &wgpu::TextureView,
-    samp1: &wgpu::Sampler,
-    uniform: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("mix bg"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(tex0),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(samp0),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(tex1),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::Sampler(samp1),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: uniform.as_entire_binding(),
-            },
-        ],
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uniform_block_sizes_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<BlurUniforms>(), 16);
-        assert_eq!(std::mem::size_of::<MixUniforms>(), 16);
-        assert_eq!(std::mem::size_of::<CrtUniforms>(), 96);
-    }
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }

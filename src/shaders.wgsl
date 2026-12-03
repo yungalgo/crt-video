@@ -1,12 +1,5 @@
-// CRT multi-pass shader suite ported to WGSL from code4fukui/crt-filter (MIT)
-// and Mattias Gustavsson's crtview (MIT / Public Domain).
-//
-// Coordinate convention:
-// - wgpu textures & render targets use top-left origin: uv=(0,0) at top-left,
-//   matching ffmpeg's top-down rawvideo RGBA layout with zero CPU row flipping.
-// - Inside `fs_crt`, `uv` and `frag_coord` are mapped to exact WebGL bottom-left
-//   coordinates so curvature offset, RGB shift directions, ghosting drift,
-//   scanline scroll, and noise seed match the legacy WebGL1 renderer bit-for-bit.
+// Fused CRT multi-pass + native YUV420p GPU shader suite.
+// Ported from code4fukui/crt-filter (MIT) and Mattias Gustavsson's crtview (MIT/PD).
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
@@ -15,7 +8,6 @@ struct VertexOut {
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VertexOut {
-    // Oversized single triangle covering clip space [-1, 1] x [-1, 1].
     var out: VertexOut;
     let x = f32((vid & 1u) << 2u) - 1.0;
     let y = f32((vid & 2u) << 1u) - 1.0;
@@ -25,15 +17,11 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VertexOut {
 }
 
 // ============================================================================
-// Pass: Separable 5-tap Hardware-Linear Gaussian Blur
-//
-// Mathematically identical to the classic 9-tap Gaussian (w0=0.2270270270,
-// w1=0.1945945946, w2=0.1216216216, w3=0.0540540541, w4=0.0162162162) when
-// sampled through a linear sampler, reducing texture fetches by 44%.
+// Pass: 5-tap Hardware-Linear Separable Gaussian Blur (exact 9-tap identity)
 // ============================================================================
 
 struct BlurUniforms {
-    blur: vec2<f32>,
+    step: vec2<f32>,
     _pad: vec2<f32>,
 };
 
@@ -41,39 +29,89 @@ struct BlurUniforms {
 @group(0) @binding(1) var blur_samp: sampler;
 @group(0) @binding(2) var<uniform> blur_u: BlurUniforms;
 
+fn blur5(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>, b: vec2<f32>) -> vec4<f32> {
+    var s = textureSample(tex, samp, uv) * 0.2270270270;
+    s += textureSample(tex, samp, uv - 1.3846153846 * b) * 0.3162162162;
+    s += textureSample(tex, samp, uv + 1.3846153846 * b) * 0.3162162162;
+    s += textureSample(tex, samp, uv - 3.2307692308 * b) * 0.0702702703;
+    s += textureSample(tex, samp, uv + 3.2307692308 * b) * 0.0702702703;
+    return s;
+}
+
 @fragment
 fn fs_blur(in: VertexOut) -> @location(0) vec4<f32> {
-    let uv = in.uv;
-    let b = blur_u.blur;
-    var sum = textureSample(blur_tex, blur_samp, uv) * 0.2270270270;
-    sum += textureSample(blur_tex, blur_samp, uv - 1.3846153846 * b) * 0.3162162162;
-    sum += textureSample(blur_tex, blur_samp, uv + 1.3846153846 * b) * 0.3162162162;
-    sum += textureSample(blur_tex, blur_samp, uv - 3.2307692308 * b) * 0.0702702703;
-    sum += textureSample(blur_tex, blur_samp, uv + 3.2307692308 * b) * 0.0702702703;
-    return sum;
+    return blur5(blur_tex, blur_samp, in.uv, blur_u.step);
+}
+
+// 1-pass 4-tap bilinear 2D softness blur (exact identity for separable 9-tap with r <= 0.25).
+@fragment
+fn fs_soft2d(in: VertexOut) -> @location(0) vec4<f32> {
+    let d = blur_u.step;
+    return 0.25 * (
+        textureSample(blur_tex, blur_samp, in.uv + vec2<f32>(-d.x, -d.y))
+        + textureSample(blur_tex, blur_samp, in.uv + vec2<f32>( d.x, -d.y))
+        + textureSample(blur_tex, blur_samp, in.uv + vec2<f32>(-d.x,  d.y))
+        + textureSample(blur_tex, blur_samp, in.uv + vec2<f32>( d.x,  d.y))
+    );
 }
 
 // ============================================================================
-// Pass: Max-Mix (handles both `accumulate` and `blend`)
+// Fused MRT Pass: YUV420p Unpack + Vertical Prev Blur + Accumulate + Blend
+// Replaces 3 separate passes (blur_prev_v, accumulate, blend) + CPU swscale.
 // ============================================================================
 
-struct MixUniforms {
-    modulate: f32,
-    factor: f32,
-    _pad: vec2<f32>,
+struct AccumUniforms {
+    blur_v: vec2<f32>,
+    decay: f32,
+    blend: f32,
+    color_flags: u32, // bit 0: bt709, bit 1: full_range, bit 2: use_prev_blur
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
-@group(0) @binding(0) var mix_tex0: texture_2d<f32>;
-@group(0) @binding(1) var mix_samp0: sampler;
-@group(0) @binding(2) var mix_tex1: texture_2d<f32>;
-@group(0) @binding(3) var mix_samp1: sampler;
-@group(0) @binding(4) var<uniform> mix_u: MixUniforms;
+struct AccumOut {
+    @location(0) next_accum: vec4<f32>,
+    @location(1) work: vec4<f32>,
+};
+
+@group(0) @binding(0) var y_tex: texture_2d<f32>;
+@group(0) @binding(1) var u_tex: texture_2d<f32>;
+@group(0) @binding(2) var v_tex: texture_2d<f32>;
+@group(0) @binding(3) var prev_tex: texture_2d<f32>;
+@group(0) @binding(4) var nearest_samp: sampler;
+@group(0) @binding(5) var linear_samp: sampler;
+@group(0) @binding(6) var<uniform> acc_u: AccumUniforms;
+
+fn unpack_yuv(uv: vec2<f32>) -> vec3<f32> {
+    let y_raw = textureSample(y_tex, nearest_samp, uv).r;
+    let u_raw = textureSample(u_tex, linear_samp, uv).r;
+    let v_raw = textureSample(v_tex, linear_samp, uv).r;
+    let is_full = (acc_u.color_flags & 2u) != 0u;
+    let y = select((y_raw * 255.0 - 16.0) / 219.0, y_raw, is_full);
+    let u = select((u_raw * 255.0 - 128.0) / 224.0, u_raw - 0.5, is_full);
+    let v = select((v_raw * 255.0 - 128.0) / 224.0, v_raw - 0.5, is_full);
+    if ((acc_u.color_flags & 1u) != 0u) {
+        return clamp(vec3<f32>(y + 1.5748 * v, y - 0.187324 * u - 0.468124 * v, y + 1.8556 * u), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return clamp(vec3<f32>(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u), vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 @fragment
-fn fs_max_mix(in: VertexOut) -> @location(0) vec4<f32> {
-    let a = textureSample(mix_tex0, mix_samp0, in.uv) * mix_u.modulate;
-    let b = textureSample(mix_tex1, mix_samp1, in.uv);
-    return max(a, b * mix_u.factor);
+fn fs_accum_blend(in: VertexOut) -> AccumOut {
+    let src = vec4<f32>(unpack_yuv(in.uv), 1.0);
+    if (acc_u.decay == 0.0 && acc_u.blend == 0.0) {
+        return AccumOut(src, src);
+    }
+    var prev: vec4<f32>;
+    if ((acc_u.color_flags & 4u) != 0u) {
+        prev = blur5(prev_tex, linear_samp, in.uv, acc_u.blur_v);
+    } else {
+        prev = textureSample(prev_tex, linear_samp, in.uv);
+    }
+    let next_accum = max(src, prev * acc_u.decay);
+    let work = max(src, next_accum * acc_u.blend);
+    return AccumOut(next_accum, work);
 }
 
 // ============================================================================
@@ -106,14 +144,11 @@ struct CrtUniforms {
 @group(0) @binding(2) var crt_samp: sampler;
 @group(0) @binding(3) var<uniform> crt_u: CrtUniforms;
 
-fn glsl_mod(x: f32, y: f32) -> f32 {
-    return x - y * floor(x / y);
-}
+fn glsl_mod(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }
 
 fn tsample(tex: texture_2d<f32>, tc: vec2<f32>) -> vec3<f32> {
     let raw = textureSample(tex, crt_samp, vec2<f32>(tc.x, 1.0 - tc.y)).rgb;
-    let s = pow(max(abs(raw), vec3<f32>(0.0)), vec3<f32>(2.2));
-    return s * crt_u.brightness;
+    return pow(max(abs(raw), vec3<f32>(0.0)), vec3<f32>(2.2)) * crt_u.brightness;
 }
 
 fn filmic(lcol: vec3<f32>) -> vec3<f32> {
@@ -131,152 +166,126 @@ fn curve(uv_in: vec2<f32>) -> vec2<f32> {
 }
 
 fn rand(co: vec2<f32>) -> f32 {
-    let a = 12.9898;
-    let b = 78.233;
-    let c = 43758.5453;
-    let dt = dot(co, vec2<f32>(a, b));
-    let sn = glsl_mod(dt, 3.14);
-    return fract(sin(sn) * c);
+    return fract(sin(glsl_mod(dot(co, vec2<f32>(12.9898, 78.233)), 3.14)) * 43758.5453);
 }
 
 @fragment
 fn fs_crt(in: VertexOut) -> @location(0) vec4<f32> {
-    // Map wgpu top-left coordinates to exact WebGL bottom-left convention.
     let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
     let frag_coord = vec2<f32>(in.pos.x, crt_u.resolution.y - in.pos.y);
     let time = crt_u.time;
-    let res = crt_u.resolution;
-    let eff_res = res * crt_u.scale_ratio;
-
-    // Barrel curvature (classic: curvature = 0.6 -> mix(curve(uv), uv, 0.4))
+    let eff_res = crt_u.resolution * crt_u.scale_ratio;
     let curved_uv = mix(uv, curve(uv), crt_u.curvature);
-    let scuv = curved_uv;
 
-    // Main color + subtle horizontal wobble + RGB convergence offsets
     var x = sin(0.1 * time + curved_uv.y * 13.0)
           * sin(0.23 * time + curved_uv.y * 19.0)
-          * sin(0.3 + 0.11 * time + curved_uv.y * 23.0)
-          * 0.0012;
-    let o = sin((frag_coord.y * crt_u.scale_ratio) / 1.5) / eff_res.x;
-    x += o * 0.25;
+          * sin(0.3 + 0.11 * time + curved_uv.y * 23.0) * 0.0012;
+    x += (sin((frag_coord.y * crt_u.scale_ratio) / 1.5) / eff_res.x) * 0.25;
     x *= 0.2 * crt_u.aberration;
 
     let ab = crt_u.aberration;
     let lift = crt_u.black_lift;
-    var col: vec3<f32>;
-    col.r = tsample(crt_backbuffer, vec2<f32>(x + scuv.x + 0.0009 * ab, scuv.y + 0.0009 * ab)).x + lift;
-    col.g = tsample(crt_backbuffer, vec2<f32>(x + scuv.x + 0.0000,      scuv.y - 0.0011 * ab)).y + lift;
-    col.b = tsample(crt_backbuffer, vec2<f32>(x + scuv.x - 0.0015 * ab, scuv.y + 0.0000)).z + lift;
+    var col = vec3<f32>(
+        tsample(crt_backbuffer, vec2<f32>(x + curved_uv.x + 0.0009 * ab, curved_uv.y + 0.0009 * ab)).x + lift,
+        tsample(crt_backbuffer, vec2<f32>(x + curved_uv.x,               curved_uv.y - 0.0011 * ab)).y + lift,
+        tsample(crt_backbuffer, vec2<f32>(x + curved_uv.x - 0.0015 * ab, curved_uv.y)).z + lift,
+    );
 
-    // Drifting RGB ghosting / halation (uniform branch skips 3 texture taps when ghosting == 0)
     if (crt_u.ghosting > 0.0) {
         var lum = clamp(col.r * 0.299 + col.g * 0.587 + col.b * 0.114, 0.0, 1.0);
-        lum = 1.0 - lum * lum;
-        lum = (1.0 - lum) * 0.85 + 0.15;
-
+        lum = (lum * lum) * 0.85 + 0.15;
         let ghs = crt_u.ghosting;
-        let r = tsample(
-            crt_blurbuffer,
-            vec2<f32>(x - 0.014, -0.027) * 0.85
-                + 0.007 * vec2<f32>(
-                    0.35 * sin(1.0 / 7.0 + 15.0 * curved_uv.y + 0.9 * time),
-                    0.35 * sin(2.0 / 7.0 + 10.0 * curved_uv.y + 1.37 * time),
-                )
-                + vec2<f32>(scuv.x + 0.001, scuv.y + 0.001),
-        ) * vec3<f32>(0.5, 0.25, 0.25);
-
-        let g = tsample(
-            crt_blurbuffer,
-            vec2<f32>(x - 0.019, -0.020) * 0.85
-                + 0.007 * vec2<f32>(
-                    0.35 * cos(1.0 / 9.0 + 15.0 * curved_uv.y + 0.5 * time),
-                    0.35 * sin(2.0 / 9.0 + 10.0 * curved_uv.y + 1.50 * time),
-                )
-                + vec2<f32>(scuv.x + 0.000, scuv.y - 0.002),
-        ) * vec3<f32>(0.25, 0.5, 0.25);
-
-        let b = tsample(
-            crt_blurbuffer,
-            vec2<f32>(x - 0.017, -0.003) * 0.85
-                + 0.007 * vec2<f32>(
-                    0.35 * sin(2.0 / 3.0 + 15.0 * curved_uv.y + 0.7 * time),
-                    0.35 * cos(2.0 / 3.0 + 10.0 * curved_uv.y + 1.63 * time),
-                )
-                + vec2<f32>(scuv.x - 0.002, scuv.y + 0.000),
-        ) * vec3<f32>(0.25, 0.25, 0.5);
-
-        let r_c = clamp(3.0 * r, vec3<f32>(0.0), vec3<f32>(1.0));
-        let g_c = clamp(3.0 * g, vec3<f32>(0.0), vec3<f32>(1.0));
-        let b_c = clamp(3.0 * b, vec3<f32>(0.0), vec3<f32>(1.0));
-        var ghost = vec3<f32>(0.0);
-        ghost += (ghs * (1.0 - 0.299)) * (r_c * r_c) * lum;
-        ghost += (ghs * (1.0 - 0.587)) * (g_c * g_c) * lum;
-        ghost += (ghs * (1.0 - 0.114)) * (b_c * b_c) * lum;
-        col += ghost;
+        let r = tsample(crt_blurbuffer, vec2<f32>(x - 0.014, -0.027) * 0.85 + 0.007 * vec2<f32>(0.35 * sin(1.0 / 7.0 + 15.0 * curved_uv.y + 0.9 * time), 0.35 * sin(2.0 / 7.0 + 10.0 * curved_uv.y + 1.37 * time)) + vec2<f32>(curved_uv.x + 0.001, curved_uv.y + 0.001)) * vec3<f32>(0.5, 0.25, 0.25);
+        let g = tsample(crt_blurbuffer, vec2<f32>(x - 0.019, -0.020) * 0.85 + 0.007 * vec2<f32>(0.35 * cos(1.0 / 9.0 + 15.0 * curved_uv.y + 0.5 * time), 0.35 * sin(2.0 / 9.0 + 10.0 * curved_uv.y + 1.50 * time)) + vec2<f32>(curved_uv.x, curved_uv.y - 0.002)) * vec3<f32>(0.25, 0.5, 0.25);
+        let b = tsample(crt_blurbuffer, vec2<f32>(x - 0.017, -0.003) * 0.85 + 0.007 * vec2<f32>(0.35 * sin(2.0 / 3.0 + 15.0 * curved_uv.y + 0.7 * time), 0.35 * cos(2.0 / 3.0 + 10.0 * curved_uv.y + 1.63 * time)) + vec2<f32>(curved_uv.x - 0.002, curved_uv.y)) * vec3<f32>(0.25, 0.25, 0.5);
+        let rc = clamp(3.0 * r, vec3<f32>(0.0), vec3<f32>(1.0));
+        let gc = clamp(3.0 * g, vec3<f32>(0.0), vec3<f32>(1.0));
+        let bc = clamp(3.0 * b, vec3<f32>(0.0), vec3<f32>(1.0));
+        col += ((ghs * 0.701) * (rc * rc) + (ghs * 0.413) * (gc * gc) + (ghs * 0.886) * (bc * bc)) * lum;
     }
 
-    // Level adjustment (analog phosphor tint + S-curve)
     col *= crt_u.tint;
-    let col2 = col * col;
-    let col5 = col2 * col2 * col;
-    col = clamp(1.3 * col + 0.75 * col2 + 1.25 * col5, vec3<f32>(0.0), vec3<f32>(10.0));
+    let c2 = col * col;
+    col = clamp(1.3 * col + 0.75 * c2 + 1.25 * c2 * c2 * col, vec3<f32>(0.0), vec3<f32>(10.0));
 
-    // Vignette
     if (crt_u.vignette > 0.0) {
-        var vig = 0.1 + 16.0 * curved_uv.x * curved_uv.y * (1.0 - curved_uv.x) * (1.0 - curved_uv.y);
-        vig = 1.5 * pow(max(vig, 0.0), 0.25);
-        if (vig > 1.0) {
-            vig = 1.0 + smoothstep(1.0, 1.5, vig) * 0.2;
-        }
+        var vig = 1.5 * pow(max(0.1 + 16.0 * curved_uv.x * curved_uv.y * (1.0 - curved_uv.x) * (1.0 - curved_uv.y), 0.0), 0.25);
+        if (vig > 1.0) { vig = 1.0 + smoothstep(1.0, 1.5, vig) * 0.2; }
         col *= mix(1.0, vig, crt_u.vignette);
     }
-
-    // Scanlines
     if (crt_u.scanlines > 0.0) {
-        let scans = clamp(
-            0.35 + 0.18 * sin(crt_u.scanline_speed * time + curved_uv.y * eff_res.y * crt_u.scanline_density),
-            0.0,
-            1.0,
-        );
-        let s = pow(scans, 0.9);
+        let s = pow(clamp(0.35 + 0.18 * sin(crt_u.scanline_speed * time + curved_uv.y * eff_res.y * crt_u.scanline_density), 0.0, 1.0), 0.9);
         col *= mix(1.0, s, crt_u.scanlines);
     }
-
-    // Vertical RGB shadow mask
     if (crt_u.shadow_mask > 0.0) {
-        let mask = 1.0 - crt_u.shadow_mask * clamp(glsl_mod(frag_coord.x * crt_u.scale_ratio, 3.0) * 0.5, 0.0, 1.0);
-        col *= mask;
+        col *= 1.0 - crt_u.shadow_mask * clamp(glsl_mod(frag_coord.x * crt_u.scale_ratio, 3.0) * 0.5, 0.0, 1.0);
     }
-
-    // Filmic tone map
     col = filmic(col);
-
-    // RF noise
     if (crt_u.noise > 0.0) {
         let seed = curved_uv * eff_res;
-        let noise_vec = pow(
-            max(
-                vec3<f32>(
-                    rand(seed + time),
-                    rand(seed + time * 2.0),
-                    rand(seed + time * 3.0),
-                ),
-                vec3<f32>(0.0),
-            ),
-            vec3<f32>(1.5),
-        );
-        col -= crt_u.noise * noise_vec;
+        let n = pow(max(vec3<f32>(rand(seed + time), rand(seed + time * 2.0), rand(seed + time * 3.0)), vec3<f32>(0.0)), vec3<f32>(1.5));
+        col -= crt_u.noise * n;
     }
-
-    // Subtle brightness flicker
     if (crt_u.flicker > 0.0) {
         col *= 1.0 - crt_u.flicker * (sin(50.0 * time + curved_uv.y * 2.0) * 0.5 + 0.5);
     }
-
-    // Outer curved bezel clamp
     if (curved_uv.x < 0.0 || curved_uv.x > 1.0 || curved_uv.y < 0.0 || curved_uv.y > 1.0) {
         col = crt_u.bgcolor;
     }
-
     return vec4<f32>(col, 1.0);
+}
+
+// ============================================================================
+// Compute Pass: Tightly Packed RGBA -> BT.601 Studio-Swing YUV420p (I420)
+// Eliminates 256B row padding, cuts readback & pipe bandwidth by 2.67x,
+// and eliminates ffmpeg CPU swscale on the encoder.
+// ============================================================================
+
+struct PackUniforms {
+    width: u32,
+    height: u32,
+    y_size: u32,
+    uv_size: u32,
+};
+
+@group(0) @binding(0) var pack_tex: texture_2d<f32>;
+@group(0) @binding(1) var pack_samp: sampler;
+@group(0) @binding(2) var<storage, read_write> pack_out: array<u32>;
+@group(0) @binding(3) var<uniform> pack_u: PackUniforms;
+
+fn pack_byte(idx: u32) -> u32 {
+    let w = pack_u.width;
+    let h = pack_u.height;
+    let y_size = pack_u.y_size;
+    let uv_size = pack_u.uv_size;
+    if (idx < y_size) {
+        let px = idx % w;
+        let py = idx / w;
+        let c = textureLoad(pack_tex, vec2<i32>(i32(px), i32(py)), 0).rgb;
+        return u32(clamp(round(16.0 + 65.481 * c.r + 128.553 * c.g + 24.966 * c.b), 0.0, 255.0));
+    }
+    let total = y_size + 2u * uv_size;
+    if (idx >= total) { return 0u; }
+    let cw = w / 2u;
+    let is_v = idx >= y_size + uv_size;
+    let ci = idx - y_size - select(0u, uv_size, is_v);
+    let cx = ci % cw;
+    let cy = ci / cw;
+    // Exact center of the 2x2 pixel block -> 1 hardware bilinear fetch averages all 4 pixels.
+    let uv = vec2<f32>((f32(cx * 2u) + 1.0) / f32(w), (f32(cy * 2u) + 1.0) / f32(h));
+    let c = textureSampleLevel(pack_tex, pack_samp, uv, 0.0).rgb;
+    if (!is_v) {
+        return u32(clamp(round(128.0 - 37.797 * c.r - 74.203 * c.g + 112.0 * c.b), 0.0, 255.0));
+    }
+    return u32(clamp(round(128.0 + 112.0 * c.r - 93.786 * c.g - 18.214 * c.b), 0.0, 255.0));
+}
+
+@compute @workgroup_size(256)
+fn cs_pack_yuv420(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let base = gid.x * 4u;
+    if (base >= pack_u.y_size + 2u * pack_u.uv_size) { return; }
+    pack_out[gid.x] = pack_byte(base)
+        | (pack_byte(base + 1u) << 8u)
+        | (pack_byte(base + 2u) << 16u)
+        | (pack_byte(base + 3u) << 24u);
 }

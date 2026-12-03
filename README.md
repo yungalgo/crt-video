@@ -11,7 +11,7 @@ Applies a multi-pass retro CRT pipeline—temporal phosphor persistence, asymmet
 ## Highlights
 
 - **Real GPU acceleration, zero `xvfb` / browser / Node bloat:** Runs natively on Metal (macOS), Vulkan (Linux/Windows), and DX12 (Windows), with automatic software fallback via Mesa Lavapipe (`--software-gpu`) on headless Linux servers.
-- **Faster than real-time:** ~250+ fps at 720p on Apple M3 Pro (Metal) with `libx264` CRF 18 using a 5-tap hardware-linear Gaussian blur, ping-pong phosphor accumulation, conditional pass skipping, and a bounded 3-thread `decode → GPU → encode` pipeline.
+- **Faster than real-time:** **~440 fps** at 720p (`~530 fps` with `ultrafast`, **~190 fps** at 1080p) on Apple M3 Pro (Metal) using a fused 6-pass GPU graph, native YUV420p GPU pack/unpack (2.67× less pipe/memory bandwidth and zero CPU `swscale`), true `wait_for` GPU frame pipelining, and a bounded 3-thread `decode → GPU → encode` architecture.
 - **Opinionated defaults, every knob movable:** 3-layer override system (`--preset` → `--config file.json` → CLI flags), plus output scaling (`--width`/`--height`), `--fps`, rotation-aware phone video handling, and single-pass lossless audio copy (`-c:a copy`).
 - **Dual CLI + Rust library:** Use `crt-video` from the command line or embed `crt_video::CrtRenderer` / `crt_video::process_video` directly in Rust apps.
 
@@ -60,7 +60,7 @@ Parameters resolve in three layers, where each layer only overrides the fields i
    - `classic` *(default)*: faithful `code4fukui` / Mattias Gustavsson `crtview` look
    - `subtle`: gentler curvature, scanlines, and phosphor persistence
    - `arcade`: deeper curvature, stronger shadow mask, heavier glow & noise
-   - `clean`: neutral color tint (`1,1,1`), zero RF noise/flicker, skips phosphor passes (`3 passes/frame`) — great for UI demos
+   - `clean`: neutral color tint (`1,1,1`), zero RF noise/flicker, skips phosphor & softness passes (`4 passes/frame`) — great for UI demos
 2. **JSON config (`--config my-crt.json`)** — partial or full JSON object overriding the preset.
 3. **CLI flags** — fine-tune any individual parameter on top of the config.
 
@@ -148,12 +148,12 @@ let stats = process_video(&ProcessJob {
 })?;
 ```
 
-Or use `crt_video::renderer::CrtRenderer` directly on raw RGBA frame buffers.
+Or use `crt_video::renderer::CrtRenderer` directly on raw `yuv420p` frame buffers.
 
 ## How It Works
 
-1. **Bounded 3-thread pipeline:** A decode thread reads raw RGBA frames from `ffmpeg`, the main thread runs the `wgpu` shader graph with double-buffered staging readback, and an encode thread streams frames straight into `ffmpeg` (with 4 recycled buffers total for flat memory usage and zero temp files).
-2. **Optimized pass graph:** Uses a mathematically exact 5-tap hardware-linear Gaussian blur (44% fewer texture fetches than 9-tap), ping-ponged accumulation textures (no copy pass), native top-down coordinate mapping (no CPU vertical flip), and dynamic pass skipping whenever phosphor persistence, softness blur, or halation are set to `0`.
+1. **Native YUV420p 3-thread pipeline:** `ffmpeg` decodes directly to `yuv420p` (with VFR-to-CFR lock and BT.709/full-range detection), a decode thread feeds the GPU thread over bounded recycled buffers, a compute shader packs shaded frames straight into tight `yuv420p` (cutting pipe and readback bandwidth by 2.67× with zero `swscale`), and an encode thread streams them into `ffmpeg` while concurrent stderr drain threads prevent pipe saturation deadlocks.
+2. **Fused 6-pass GPU graph:** Collapses legacy's 10-pass graph down to 6 render passes (MRT `fs_accum_blend` fuses YUV unpack + vertical prev blur + accumulate + blend; 1-pass 4-tap `fs_soft2d` replaces 2-pass beam softness; 5-tap hardware-linear Gaussian replaces 9-tap; disabled passes are omitted from the render schedule) with `PollType::wait_for(prev_sub)` overlapping GPU execution of frame `N` with readback of frame `N-1`.
 
 ## License & Attribution
 
