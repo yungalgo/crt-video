@@ -1,0 +1,12 @@
+/target
+Cargo.lock
+.DS_Store
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.png
+*.jpg
+!docs/**/*.png
+tmp/
+samples/

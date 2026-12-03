@@ -1,0 +1,16 @@
+Third-Party Attributions
+========================
+
+The CRT shader math and multi-pass phosphor accumulation graph in `src/shaders.wgsl`
+are ported to WGSL from the following open-source works:
+
+1. `code4fukui/crt-filter`
+   https://github.com/code4fukui/crt-filter
+   License: MIT License
+
+2. `mattiasgustavsson/crtview` (CRT shader by Mattias Gustavsson)
+   https://github.com/mattiasgustavsson/crtview
+   License: Dual MIT License / Public Domain
+
+3. PICO-8 WebGL CRT pass framework by ultrabrite (@SpaceTrucker2k0)
+   https://www.lexaloffle.com/bbs/?tid=33488
