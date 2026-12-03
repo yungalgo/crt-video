@@ -215,6 +215,7 @@ fn resolve_params(cli: &Cli) -> Result<CrtParams> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let params = resolve_params(&cli)?;
+    params.validate()?;
 
     if cli.dump_preset {
         println!("{}", serde_json::to_string_pretty(&params)?);

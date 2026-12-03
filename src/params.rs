@@ -202,6 +202,55 @@ impl CrtParams {
             self.reference_height = v;
         }
     }
+
+    pub fn validate(&self) -> Result<()> {
+        let check_finite = |name: &str, v: f32| -> Result<()> {
+            if !v.is_finite() {
+                bail!("Parameter '{name}' must be a finite number");
+            }
+            Ok(())
+        };
+        let check_non_neg = |name: &str, v: f32| -> Result<()> {
+            check_finite(name, v)?;
+            if v < 0.0 {
+                bail!("Parameter '{name}' must be >= 0.0 (got {v})");
+            }
+            Ok(())
+        };
+        let check_unit = |name: &str, v: f32| -> Result<()> {
+            check_finite(name, v)?;
+            if !(0.0..=1.0).contains(&v) {
+                bail!("Parameter '{name}' must be in 0.0..=1.0 (got {v})");
+            }
+            Ok(())
+        };
+
+        check_non_neg("curvature", self.curvature)?;
+        check_unit("phosphor_decay", self.phosphor_decay)?;
+        check_unit("phosphor_blend", self.phosphor_blend)?;
+        check_non_neg("aberration", self.aberration)?;
+        check_non_neg("ghosting", self.ghosting)?;
+        check_unit("scanlines", self.scanlines)?;
+        check_non_neg("scanline_density", self.scanline_density)?;
+        check_finite("scanline_speed", self.scanline_speed)?;
+        check_unit("shadow_mask", self.shadow_mask)?;
+        check_unit("vignette", self.vignette)?;
+        check_non_neg("noise", self.noise)?;
+        check_unit("flicker", self.flicker)?;
+        check_non_neg("blur_radius", self.blur_radius)?;
+        check_non_neg("softness_radius", self.softness_radius)?;
+        check_non_neg("brightness", self.brightness)?;
+        check_non_neg("black_lift", self.black_lift)?;
+        check_finite("time_scale", self.time_scale)?;
+        check_non_neg("reference_height", self.reference_height)?;
+        for (i, c) in self.tint.iter().enumerate() {
+            check_non_neg(&format!("tint[{i}]"), *c)?;
+        }
+        for (i, c) in self.bg_color.iter().enumerate() {
+            check_unit(&format!("bg_color[{i}]"), *c)?;
+        }
+        Ok(())
+    }
 }
 
 /// Partial override layer used for JSON config files and CLI flags.
@@ -253,7 +302,9 @@ pub fn parse_hex_color(raw: &str) -> Result<[f32; 3]> {
 pub fn parse_rgb_triple(raw: &str) -> Result<[f32; 3]> {
     let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
     if parts.len() != 3 {
-        bail!("Invalid RGB triple '{raw}': expected 3 comma-separated floats (e.g. 0.95,1.05,0.95)");
+        bail!(
+            "Invalid RGB triple '{raw}': expected 3 comma-separated floats (e.g. 0.95,1.05,0.95)"
+        );
     }
     let r: f32 = parts[0]
         .parse()
@@ -284,7 +335,10 @@ mod tests {
 
     #[test]
     fn parses_rgb_triples() {
-        assert_eq!(parse_rgb_triple("0.95, 1.05, 0.95").unwrap(), [0.95, 1.05, 0.95]);
+        assert_eq!(
+            parse_rgb_triple("0.95, 1.05, 0.95").unwrap(),
+            [0.95, 1.05, 0.95]
+        );
         assert!(parse_rgb_triple("1,2").is_err());
     }
 
@@ -297,5 +351,28 @@ mod tests {
         // Subtle preset values remain intact.
         assert_eq!(params.scanlines, 0.55);
         assert_eq!(params.phosphor_decay, 0.85);
+    }
+
+    #[test]
+    fn validates_presets_and_rejects_bad_ranges() {
+        for preset in [
+            Preset::Classic,
+            Preset::Subtle,
+            Preset::Arcade,
+            Preset::Clean,
+        ] {
+            CrtParams::from_preset(preset).validate().unwrap();
+        }
+        let bad = CrtParams {
+            phosphor_decay: 1.5,
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+
+        let nan = CrtParams {
+            curvature: f32::NAN,
+            ..Default::default()
+        };
+        assert!(nan.validate().is_err());
     }
 }

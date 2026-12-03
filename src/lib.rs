@@ -2,8 +2,9 @@ pub mod ffmpeg;
 pub mod params;
 pub mod renderer;
 
+use std::fs;
 use std::io::{BufWriter, ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -58,15 +59,68 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
     Ok(true)
 }
 
+fn paths_refer_to_same_file(input: &Path, output: &Path) -> bool {
+    let Ok(canon_in) = fs::canonicalize(input) else {
+        return false;
+    };
+    if let Ok(canon_out) = fs::canonicalize(output) {
+        return canon_in == canon_out;
+    }
+    let Some(file_name) = output.file_name() else {
+        return false;
+    };
+    let parent = match output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::canonicalize(parent)
+        .map(|p| p.join(file_name) == canon_in)
+        .unwrap_or(false)
+}
+
+fn pix_fmt_requires_even_dimensions(pix_fmt: &str) -> bool {
+    pix_fmt.starts_with("yuv420") || pix_fmt.starts_with("nv12") || pix_fmt.starts_with("nv21")
+}
+
 /// Process a video through the CRT pass graph using a bounded 3-thread pipeline:
 /// `ffmpeg decode thread -> GPU shader/readback thread -> ffmpeg encode thread`.
 pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
     if !job.input.exists() {
         bail!("Input file does not exist: {}", job.input.display());
     }
+    if paths_refer_to_same_file(&job.input, &job.output) {
+        bail!(
+            "Output path matches input path ({}); refusing to overwrite input in place",
+            job.output.display()
+        );
+    }
+    job.params.validate()?;
+
+    if let Some(start) = job.start_seconds
+        && (!start.is_finite() || start < 0.0)
+    {
+        bail!("Invalid --start value: {start} (must be >= 0)");
+    }
+    if let Some(dur) = job.duration_seconds
+        && (!dur.is_finite() || dur <= 0.0)
+    {
+        bail!("Invalid --duration value: {dur} (must be > 0)");
+    }
+    if job.width == Some(0) || job.height == Some(0) {
+        bail!("--width and --height must be > 0");
+    }
+
+    if let Some(parent) = job.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create output directory {}", parent.display()))?;
+    }
 
     let meta = probe_video(&job.input)?;
-    let (out_w, out_h) = resolve_output_dimensions(meta.width, meta.height, job.width, job.height);
+    let require_even = pix_fmt_requires_even_dimensions(&job.pix_fmt);
+    let (out_w, out_h) =
+        resolve_output_dimensions(meta.width, meta.height, job.width, job.height, require_even);
     let scale = (out_w != meta.width || out_h != meta.height).then_some((out_w, out_h));
 
     let (out_fps, out_fps_rate) = match job.fps {
@@ -135,10 +189,7 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
         .stdout
         .take()
         .context("Missing decoder stdout pipe")?;
-    let enc_stdin = encoder
-        .stdin
-        .take()
-        .context("Missing encoder stdin pipe")?;
+    let enc_stdin = encoder.stdin.take().context("Missing encoder stdin pipe")?;
 
     let frame_bytes = out_w as usize * out_h as usize * 4;
     let started = Instant::now();
@@ -205,7 +256,7 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
                 prev_slot = Some(cur_slot);
                 frames_rendered += 1;
 
-                if !job.quiet && frames_rendered % 60 == 0 {
+                if !job.quiet && frames_rendered.is_multiple_of(60) {
                     let elapsed = started.elapsed().as_secs_f64();
                     let speed_fps = frames_rendered as f64 / elapsed.max(0.001);
                     if let Some(total) = expected_frames {
@@ -250,21 +301,31 @@ pub fn process_video(job: &ProcessJob) -> Result<ProcessStats> {
 
     let dec_out = decoder.wait_with_output()?;
     let enc_out = encoder.wait_with_output()?;
-    pipeline_result?;
 
+    // Surface ffmpeg encoder stderr first (an encoder exit causes a secondary BrokenPipe in the decoder).
+    if !enc_out.status.success() {
+        let _ = fs::remove_file(&job.output);
+        bail!(
+            "ffmpeg encoder failed ({}): {}",
+            enc_out.status,
+            String::from_utf8_lossy(&enc_out.stderr).trim()
+        );
+    }
     if !dec_out.status.success() {
+        let _ = fs::remove_file(&job.output);
         bail!(
             "ffmpeg decoder failed ({}): {}",
             dec_out.status,
             String::from_utf8_lossy(&dec_out.stderr).trim()
         );
     }
-    if !enc_out.status.success() {
-        bail!(
-            "ffmpeg encoder failed ({}): {}",
-            enc_out.status,
-            String::from_utf8_lossy(&enc_out.stderr).trim()
-        );
+    if let Err(err) = pipeline_result {
+        let _ = fs::remove_file(&job.output);
+        return Err(err);
+    }
+    if frames_rendered == 0 {
+        let _ = fs::remove_file(&job.output);
+        bail!("No video frames decoded (check --start offset or input file)");
     }
 
     let elapsed = started.elapsed();

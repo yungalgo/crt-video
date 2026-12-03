@@ -65,7 +65,7 @@ struct ProbeFormat {
 
 fn to_even(v: u32) -> u32 {
     let clamped = v.max(2);
-    if clamped % 2 == 0 {
+    if clamped.is_multiple_of(2) {
         clamped
     } else {
         clamped + 1
@@ -77,9 +77,16 @@ pub fn resolve_output_dimensions(
     src_h: u32,
     req_w: Option<u32>,
     req_h: Option<u32>,
+    require_even: bool,
 ) -> (u32, u32) {
     match (req_w, req_h) {
-        (None, None) => (src_w, src_h),
+        (None, None) => {
+            if require_even {
+                (to_even(src_w), to_even(src_h))
+            } else {
+                (src_w, src_h)
+            }
+        }
         (Some(w), Some(h)) => (to_even(w), to_even(h)),
         (Some(w), None) => {
             let w = to_even(w);
@@ -211,10 +218,11 @@ pub struct DecodeConfig<'a> {
 pub fn spawn_decoder(cfg: &DecodeConfig<'_>) -> Result<Child> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error"]);
-    if let Some(hw) = cfg.hwaccel {
-        if !hw.is_empty() && hw != "none" {
-            cmd.args(["-hwaccel", hw]);
-        }
+    if let Some(hw) = cfg.hwaccel
+        && !hw.is_empty()
+        && hw != "none"
+    {
+        cmd.args(["-hwaccel", hw]);
     }
     if let Some(start) = cfg.start_seconds {
         cmd.args(["-ss", &format!("{start:.6}")]);
@@ -235,7 +243,9 @@ pub fn spawn_decoder(cfg: &DecodeConfig<'_>) -> Result<Child> {
         cmd.args(["-vf", &vf_parts.join(",")]);
     }
 
-    cmd.args(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+    cmd.args([
+        "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+    ]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -331,9 +341,7 @@ pub fn spawn_encoder(cfg: &EncodeConfig<'_>) -> Result<Child> {
             AudioMode::Aac => false,
             AudioMode::Auto => {
                 cfg.start_seconds.is_none()
-                    && cfg
-                        .audio_codec
-                        .is_some_and(is_mp4_copy_compatible_audio)
+                    && cfg.audio_codec.is_some_and(is_mp4_copy_compatible_audio)
             }
             AudioMode::None => false,
         };
@@ -352,8 +360,7 @@ pub fn spawn_encoder(cfg: &EncodeConfig<'_>) -> Result<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    cmd.spawn()
-        .context("Failed to spawn ffmpeg encoder")
+    cmd.spawn().context("Failed to spawn ffmpeg encoder")
 }
 
 #[cfg(test)]
@@ -362,9 +369,29 @@ mod tests {
 
     #[test]
     fn resolves_scaled_even_dimensions() {
-        assert_eq!(resolve_output_dimensions(1920, 1080, None, None), (1920, 1080));
-        assert_eq!(resolve_output_dimensions(1920, 1080, Some(640), None), (640, 360));
-        assert_eq!(resolve_output_dimensions(1920, 1080, None, Some(720)), (1280, 720));
-        assert_eq!(resolve_output_dimensions(1920, 1080, Some(853), None), (854, 480));
+        assert_eq!(
+            resolve_output_dimensions(1920, 1080, None, None, true),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_output_dimensions(853, 480, None, None, true),
+            (854, 480)
+        );
+        assert_eq!(
+            resolve_output_dimensions(853, 480, None, None, false),
+            (853, 480)
+        );
+        assert_eq!(
+            resolve_output_dimensions(1920, 1080, Some(640), None, true),
+            (640, 360)
+        );
+        assert_eq!(
+            resolve_output_dimensions(1920, 1080, None, Some(720), true),
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_output_dimensions(1920, 1080, Some(853), None, true),
+            (854, 480)
+        );
     }
 }

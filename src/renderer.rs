@@ -136,8 +136,7 @@ impl CrtRenderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("crt-video device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults()
-                .using_resolution(adapter.limits()),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
@@ -207,7 +206,8 @@ impl CrtRenderer {
         );
         let backbuffer_view = backbuffer.create_view(&Default::default());
 
-        let fbo_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let fbo_usage =
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
         let accum_a = create_texture(&device, "accum_a", width, height, fbo_usage);
         let accum_b = create_texture(&device, "accum_b", width, height, fbo_usage);
         let blur_buf = create_texture(&device, "blur_buf", width, height, fbo_usage);
@@ -341,8 +341,20 @@ impl CrtRenderer {
             };
 
             PhaseBindGroups {
-                blur_prev_h: make_blur_bg(&device, &blur_bgl, prev_view, &linear_sampler, &blur_wide_h_u),
-                blur_prev_v: make_blur_bg(&device, &blur_bgl, &blur_tmp_view, &linear_sampler, &blur_wide_v_u),
+                blur_prev_h: make_blur_bg(
+                    &device,
+                    &blur_bgl,
+                    prev_view,
+                    &linear_sampler,
+                    &blur_wide_h_u,
+                ),
+                blur_prev_v: make_blur_bg(
+                    &device,
+                    &blur_bgl,
+                    &blur_tmp_view,
+                    &linear_sampler,
+                    &blur_wide_v_u,
+                ),
                 accumulate: make_mix_bg(
                     &device,
                     &mix_bgl,
@@ -361,10 +373,34 @@ impl CrtRenderer {
                     &linear_sampler,
                     &blend_u,
                 ),
-                blur_soft_h: make_blur_bg(&device, &blur_bgl, soft_input_view, &linear_sampler, &blur_soft_h_u),
-                blur_soft_v: make_blur_bg(&device, &blur_bgl, &blur_tmp_view, &linear_sampler, &blur_soft_v_u),
-                blur_wide_h: make_blur_bg(&device, &blur_bgl, crt_main_view, &linear_sampler, &blur_wide_h_u),
-                blur_wide_v: make_blur_bg(&device, &blur_bgl, &blur_tmp_view, &linear_sampler, &blur_wide_v_u),
+                blur_soft_h: make_blur_bg(
+                    &device,
+                    &blur_bgl,
+                    soft_input_view,
+                    &linear_sampler,
+                    &blur_soft_h_u,
+                ),
+                blur_soft_v: make_blur_bg(
+                    &device,
+                    &blur_bgl,
+                    &blur_tmp_view,
+                    &linear_sampler,
+                    &blur_soft_v_u,
+                ),
+                blur_wide_h: make_blur_bg(
+                    &device,
+                    &blur_bgl,
+                    crt_main_view,
+                    &linear_sampler,
+                    &blur_wide_h_u,
+                ),
+                blur_wide_v: make_blur_bg(
+                    &device,
+                    &blur_bgl,
+                    &blur_tmp_view,
+                    &linear_sampler,
+                    &blur_wide_v_u,
+                ),
                 crt: device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("crt bg"),
                     layout: &crt_bgl,
@@ -483,7 +519,13 @@ impl CrtRenderer {
         );
 
         let time = self.params.time_scale * (frame_index as f64 / self.fps) as f32;
-        let crt_u = build_crt_uniforms(self.width, self.height, time, &self.params, self.scale_ratio);
+        let crt_u = build_crt_uniforms(
+            self.width,
+            self.height,
+            time,
+            &self.params,
+            self.scale_ratio,
+        );
         self.queue
             .write_buffer(&self.crt_uniform_buf, 0, bytemuck::bytes_of(&crt_u));
 
@@ -499,21 +541,46 @@ impl CrtRenderer {
 
         if self.use_phosphor {
             if self.use_prev_blur {
-                draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_prev_h);
-                draw_pass(&mut enc, &self.blur_buf_view, &self.blur_pipeline, &p.blur_prev_v);
+                draw_pass(
+                    &mut enc,
+                    &self.blur_tmp_view,
+                    &self.blur_pipeline,
+                    &p.blur_prev_h,
+                );
+                draw_pass(
+                    &mut enc,
+                    &self.blur_buf_view,
+                    &self.blur_pipeline,
+                    &p.blur_prev_v,
+                );
             }
             draw_pass(&mut enc, next_view, &self.mix_pipeline, &p.accumulate);
             draw_pass(&mut enc, work_view, &self.mix_pipeline, &p.blend);
         }
 
         if self.use_softness {
-            draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_soft_h);
+            draw_pass(
+                &mut enc,
+                &self.blur_tmp_view,
+                &self.blur_pipeline,
+                &p.blur_soft_h,
+            );
             draw_pass(&mut enc, work_view, &self.blur_pipeline, &p.blur_soft_v);
         }
 
         if self.use_halation {
-            draw_pass(&mut enc, &self.blur_tmp_view, &self.blur_pipeline, &p.blur_wide_h);
-            draw_pass(&mut enc, &self.blur_buf_view, &self.blur_pipeline, &p.blur_wide_v);
+            draw_pass(
+                &mut enc,
+                &self.blur_tmp_view,
+                &self.blur_pipeline,
+                &p.blur_wide_h,
+            );
+            draw_pass(
+                &mut enc,
+                &self.blur_buf_view,
+                &self.blur_pipeline,
+                &p.blur_wide_v,
+            );
         }
 
         draw_pass(&mut enc, &self.output_view, &self.crt_pipeline, &p.crt);

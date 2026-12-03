@@ -18,7 +18,7 @@ Applies a multi-pass retro CRT pipeline—temporal phosphor persistence, asymmet
 ## Requirements
 
 - `ffmpeg` and `ffprobe` on `PATH`
-- Rust 1.85+ (edition 2024) to build from source
+- Rust 1.88+ (edition 2024) to build from source
 
 ## Install / Build
 
@@ -93,6 +93,7 @@ crt-video input.mp4 --config my-crt.json --scanlines 0.75 --tint 1,1,1
 | `--hwaccel <MODE>` | — | FFmpeg decode hardware acceleration (`auto`, `videotoolbox`, `cuda`, `vaapi`) |
 | `--audio <MODE>` | `auto` | `auto` (lossless copy when MP4-compatible, else AAC 192k), `copy`, `aac`, `none` |
 | `--software-gpu` | `false` | Force software fallback GPU adapter (e.g. Lavapipe) |
+| `-q, --quiet` | `false` | Suppress progress output |
 
 ### CRT Shader Parameters
 
