@@ -151,10 +151,9 @@
   .stage-wrap {
     flex: 1;
     display: flex;
-    gap: 12px;
+    flex-direction: column;
+    gap: 10px;
     min-height: 0;
-    align-items: center;
-    justify-content: center;
     position: relative;
   }
   .stage-wrap.drag-over::after {
@@ -172,6 +171,15 @@
     color: var(--accent);
     z-index: 10;
   }
+  .stage-row {
+    flex: 1;
+    display: flex;
+    gap: 10px;
+    min-height: 0;
+    align-items: center;
+    justify-content: center;
+  }
+  .stage-row.hidden { display: none; }
   .pane {
     position: relative;
     flex: 1;
@@ -195,15 +203,15 @@
   }
   .badge {
     position: absolute;
-    top: 10px;
-    left: 10px;
+    top: 8px;
+    left: 8px;
     background: rgba(8, 10, 14, 0.82);
     backdrop-filter: blur(6px);
     border: 1px solid rgba(255, 255, 255, 0.14);
-    padding: 4px 9px;
+    padding: 3px 8px;
     border-radius: 6px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    font-size: 10.5px;
     letter-spacing: 0.02em;
     pointer-events: none;
     z-index: 2;
@@ -223,6 +231,7 @@
     z-index: 4;
     text-align: center;
     padding: 24px;
+    border-radius: 10px;
   }
   .drop-overlay.visible { display: flex; }
   .drop-overlay p { margin: 0; color: var(--muted); max-width: 360px; }
@@ -324,7 +333,7 @@
     .app { grid-template-columns: 1fr; grid-template-rows: auto auto auto; height: auto; }
     header { flex-wrap: wrap; padding: 10px 12px; }
     .hud { margin-left: 0; }
-    .stage-wrap { min-height: 360px; flex-direction: column; }
+    .stage-row { min-height: 240px; flex-direction: column; }
     aside { border-left: 0; border-top: 1px solid var(--border); }
   }
 </style>
@@ -336,9 +345,7 @@
       <span class="dot"></span>crt-video
     </a>
     <div class="tabs" id="tabs">
-      <button class="tab active" data-tab="arcade">Arcade</button>
-      <button class="tab" data-tab="ui">Live UI</button>
-      <button class="tab" data-tab="testcard">Test Card</button>
+      <button class="tab active" data-tab="uitest">UI / Test Card</button>
       <button class="tab" data-tab="file">Your Video / Image</button>
       <button class="tab" data-tab="webcam">Webcam</button>
       <button class="tab" data-tab="bench">Benchmark</button>
@@ -365,13 +372,28 @@
     </div>
 
     <div class="stage-wrap" id="stage-wrap">
-      <div class="pane" id="pane-orig">
-        <div class="badge blue" id="badge-left">ORIGINAL (Unfiltered)</div>
-        <canvas id="orig-canvas" width="1280" height="720"></canvas>
+      <!-- Top row: Live UI (also used as primary canvas for File / Webcam tabs) -->
+      <div class="stage-row" id="row-top">
+        <div class="pane" id="pane-orig">
+          <div class="badge blue" id="badge-left-top">LIVE UI — ORIGINAL</div>
+          <canvas id="orig-canvas" width="1280" height="720"></canvas>
+        </div>
+        <div class="pane" id="pane-crt">
+          <div class="badge green" id="badge-right-top">LIVE UI — WEBGL2 CRT (Opt 5-Pass · classic)</div>
+          <canvas id="gl-canvas" width="1280" height="720"></canvas>
+        </div>
       </div>
-      <div class="pane" id="pane-crt">
-        <div class="badge green" id="badge-right">WEBGL2 CRT (Opt 5-Pass · classic)</div>
-        <canvas id="gl-canvas" width="1280" height="720"></canvas>
+
+      <!-- Bottom row: Broadcast Calibration Test Card (shown on UI / Test Card tab) -->
+      <div class="stage-row" id="row-bottom">
+        <div class="pane" id="pane-orig-2">
+          <div class="badge blue">TEST CARD — ORIGINAL</div>
+          <canvas id="orig-canvas-2" width="1280" height="720"></canvas>
+        </div>
+        <div class="pane" id="pane-crt-2">
+          <div class="badge green" id="badge-right-bottom">TEST CARD — WEBGL2 CRT (Opt 5-Pass · classic)</div>
+          <canvas id="gl-canvas-2" width="1280" height="720"></canvas>
+        </div>
       </div>
 
       <div class="drop-overlay" id="file-overlay">
@@ -457,7 +479,7 @@
       <div class="section-title" style="margin-bottom:0">Use in Offline CLI</div>
       <div class="cli-snippet">crt-video in.mp4 --config crt.json</div>
       <div style="display:flex;gap:6px">
-        <button class="btn primary" id="btn-copy-json" style="flex:1">Copy JSON</button>
+        <button class="btn primary" id="btn-copy-json" style="flex:1">Copy JSON Preset</button>
         <button class="btn" id="btn-dl-json">Download</button>
         <button class="btn" id="btn-reset">Reset</button>
       </div>
@@ -467,7 +489,8 @@
 
 <video id="user-video" class="hidden-media" muted loop playsinline></video>
 <video id="cam-video" class="hidden-media" muted playsinline></video>
-<canvas id="src-canvas" class="hidden-media" width="1280" height="720"></canvas>
+<canvas id="src-ui" class="hidden-media" width="1280" height="720"></canvas>
+<canvas id="src-card" class="hidden-media" width="1280" height="720"></canvas>
 
 <script type="module">
 import { CrtWebGLRenderer, cloneParams, exportConfigJson } from "./crt-webgl.js";
@@ -490,26 +513,40 @@ const SLIDERS = [
 ];
 
 const glCanvas = document.getElementById("gl-canvas");
+const glCanvas2 = document.getElementById("gl-canvas-2");
 const origCanvas = document.getElementById("orig-canvas");
 const origCtx = origCanvas.getContext("2d");
-const srcCanvas = document.getElementById("src-canvas");
-const srcCtx = srcCanvas.getContext("2d");
+const origCanvas2 = document.getElementById("orig-canvas-2");
+const origCtx2 = origCanvas2.getContext("2d");
+const srcUiCanvas = document.getElementById("src-ui");
+const srcUiCtx = srcUiCanvas.getContext("2d");
+const srcCardCanvas = document.getElementById("src-card");
+const srcCardCtx = srcCardCanvas.getContext("2d");
 const userVideo = document.getElementById("user-video");
 const camVideo = document.getElementById("cam-video");
 
 const urlParams = new URLSearchParams(location.search);
+const preserveBuf = urlParams.get("preserve") === "1";
+
 const renderer = new CrtWebGLRenderer(glCanvas, {
   preset: "classic",
   mode: "optimized",
   halfResHalation: true,
-  preserveDrawingBuffer: urlParams.get("preserve") === "1",
+  preserveDrawingBuffer: preserveBuf,
 });
+const renderer2 = new CrtWebGLRenderer(glCanvas2, {
+  preset: "classic",
+  mode: "optimized",
+  halfResHalation: true,
+  preserveDrawingBuffer: preserveBuf,
+});
+const allRenderers = [renderer, renderer2];
 
 const gpuEl = document.getElementById("st-gpu");
 gpuEl.textContent = renderer.rendererName.replace(/^ANGLE \((.*)\)$/, "$1");
 gpuEl.title = renderer.rendererName;
 
-let currentTab = "arcade";
+let currentTab = "uitest";
 let currentPreset = "classic";
 let sideBySide = true;
 let playing = true;
@@ -541,7 +578,7 @@ for (const [key, label, min, max, step] of SLIDERS) {
   const valEl = row.querySelector(".val");
   input.addEventListener("input", () => {
     const v = Number(input.value);
-    renderer.setParams({ [key]: v });
+    for (const r of allRenderers) r.setParams({ [key]: v });
     valEl.textContent = step < 0.01 ? v.toFixed(3) : step < 1 ? v.toFixed(2) : String(v);
   });
   sliderInputs[key] = { input, valEl, step };
@@ -557,176 +594,20 @@ function syncSliders() {
 }
 syncSliders();
 
-// Shared interactive pointer state
-const ptr = { x: 640, y: 360, active: false, ripples: [] };
-function updatePointer(e) {
-  const rect = e.currentTarget.getBoundingClientRect();
-  ptr.x = ((e.clientX - rect.left) / rect.width) * srcCanvas.width;
-  ptr.y = ((e.clientY - rect.top) / rect.height) * srcCanvas.height;
-  ptr.active = true;
-}
-glCanvas.addEventListener("pointermove", updatePointer);
+// Interactive pointer state on Live UI canvas
+const ptr = { x: 640, y: 360, ripples: [] };
 glCanvas.addEventListener("pointerdown", (e) => {
-  updatePointer(e);
+  if (currentTab !== "uitest") return;
+  const rect = glCanvas.getBoundingClientRect();
+  ptr.x = ((e.clientX - rect.left) / rect.width) * srcUiCanvas.width;
+  ptr.y = ((e.clientY - rect.top) / rect.height) * srcUiCanvas.height;
   ptr.ripples.push({ x: ptr.x, y: ptr.y, r: 8, alpha: 1.0 });
   uiState.logs.push(`[EVNT] PULSE AT (${ptr.x | 0}, ${ptr.y | 0}) · PRESET=${currentPreset.toUpperCase()}`);
   if (uiState.logs.length > 9) uiState.logs.shift();
 });
 
 // ============================================================================
-// Scene 1: Procedural Retro Arcade / Synthwave (shows glow, trails, curvature)
-// ============================================================================
-const stars = Array.from({ length: 110 }, (_, i) => ({
-  x: ((i * 197.3) % 1280),
-  y: ((i * 83.7) % 360),
-  r: 1 + (i % 3) * 0.7,
-  speed: 0.4 + (i % 5) * 0.25,
-}));
-const bolts = [];
-let nextBoltAt = 0;
-
-function drawArcadeScene(ctx, W, H, t, dt) {
-  const horizon = H * 0.54;
-  // Sky gradient
-  const sky = ctx.createLinearGradient(0, 0, 0, horizon);
-  sky.addColorStop(0, "#070316");
-  sky.addColorStop(0.55, "#1f083d");
-  sky.addColorStop(1, "#6b1557");
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, W, horizon);
-
-  // Twinkling starfield
-  for (const s of stars) {
-    const a = 0.45 + 0.55 * Math.sin(t * 2.5 * s.speed + s.x);
-    ctx.fillStyle = `rgba(224, 242, 254, ${a.toFixed(2)})`;
-    ctx.fillRect(s.x, s.y, s.r * 1.5, s.r * 1.5);
-  }
-
-  // Banded retro sun
-  const sunX = W * 0.5;
-  const sunY = horizon - 38;
-  const sunR = 128;
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
-  ctx.clip();
-  const sunGrad = ctx.createLinearGradient(sunX, sunY - sunR, sunX, sunY + sunR);
-  sunGrad.addColorStop(0, "#fef08a");
-  sunGrad.addColorStop(0.45, "#fb923c");
-  sunGrad.addColorStop(1, "#ec4899");
-  ctx.fillStyle = sunGrad;
-  ctx.fillRect(sunX - sunR, sunY - sunR, sunR * 2, sunR * 2);
-  ctx.fillStyle = "#3b0a45";
-  for (let i = 0; i < 6; i++) {
-    const sy = sunY + 12 + i * 20;
-    ctx.fillRect(sunX - sunR, sy, sunR * 2, 3 + i * 1.6);
-  }
-  ctx.restore();
-
-  // Mountain silhouettes
-  ctx.fillStyle = "#120624";
-  ctx.beginPath();
-  ctx.moveTo(0, horizon);
-  const peaks = [0, 95, 220, 360, 480, 620, 770, 910, 1050, 1180, 1280];
-  const heights = [0, 82, 34, 108, 42, 22, 92, 48, 114, 62, 0];
-  for (let i = 0; i < peaks.length; i++) ctx.lineTo(peaks[i], horizon - heights[i]);
-  ctx.lineTo(W, horizon);
-  ctx.closePath();
-  ctx.fill();
-
-  // Perspective scrolling ground grid
-  const ground = ctx.createLinearGradient(0, horizon, 0, H);
-  ground.addColorStop(0, "#19072d");
-  ground.addColorStop(1, "#05020a");
-  ctx.fillStyle = ground;
-  ctx.fillRect(0, horizon, W, H - horizon);
-
-  ctx.strokeStyle = "#e879f9";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  // Vertical perspective lines
-  for (let i = -14; i <= 14; i++) {
-    ctx.moveTo(W * 0.5 + i * 28, horizon);
-    ctx.lineTo(W * 0.5 + i * 210, H);
-  }
-  // Scrolling horizontal lines (exponential perspective)
-  const scroll = (t * 1.8) % 1;
-  for (let i = 0; i < 14; i++) {
-    const p = (i + scroll) / 14;
-    const y = horizon + Math.pow(p, 2.35) * (H - horizon);
-    ctx.moveTo(0, y);
-    ctx.lineTo(W, y);
-  }
-  ctx.stroke();
-
-  // Horizon glow line
-  ctx.strokeStyle = "#38bdf8";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(0, horizon);
-  ctx.lineTo(W, horizon);
-  ctx.stroke();
-
-  // Vector fighter ship (follows mouse if moved, else smooth figure-8 flight)
-  const shipX = ptr.active ? ptr.x : W * 0.5 + Math.sin(t * 1.6) * 320;
-  const shipY = ptr.active ? Math.max(horizon - 30, Math.min(H - 80, ptr.y)) : H * 0.77 + Math.sin(t * 3.2) * 36;
-  const bank = ptr.active ? 0 : Math.cos(t * 1.6) * 0.22;
-
-  if (t >= nextBoltAt) {
-    nextBoltAt = t + 0.24;
-    bolts.push({ x: shipX - 24, y: shipY - 12, vy: -640 });
-    bolts.push({ x: shipX + 24, y: shipY - 12, vy: -640 });
-  }
-  ctx.fillStyle = "#4ade80";
-  for (let i = bolts.length - 1; i >= 0; i--) {
-    const b = bolts[i];
-    b.y += b.vy * dt;
-    if (b.y < horizon - 40) { bolts.splice(i, 1); continue; }
-    ctx.fillRect(b.x - 3, b.y - 14, 6, 26);
-  }
-
-  ctx.save();
-  ctx.translate(shipX, shipY);
-  ctx.rotate(bank);
-  // Thruster flame
-  ctx.fillStyle = "#38bdf8";
-  ctx.beginPath();
-  ctx.moveTo(-12, 20);
-  ctx.lineTo(12, 20);
-  ctx.lineTo(0, 42 + Math.sin(t * 45) * 12);
-  ctx.closePath();
-  ctx.fill();
-  // Ship hull
-  ctx.fillStyle = "#f8fafc";
-  ctx.strokeStyle = "#22d3ee";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(0, -34);
-  ctx.lineTo(44, 22);
-  ctx.lineTo(14, 14);
-  ctx.lineTo(0, 24);
-  ctx.lineTo(-14, 14);
-  ctx.lineTo(-44, 22);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-
-  // Arcade HUD
-  ctx.fillStyle = "#fde047";
-  ctx.font = "bold 24px Menlo, monospace";
-  ctx.fillText(`1UP  ${String(Math.floor(t * 1250)).padStart(7, "0")}`, 44, 52);
-  ctx.fillStyle = "#4ade80";
-  ctx.textAlign = "right";
-  ctx.fillText(`HI-SCORE  0994200`, W - 44, 52);
-  ctx.fillStyle = "#38bdf8";
-  ctx.font = "bold 16px Menlo, monospace";
-  ctx.fillText(`PRESET: ${currentPreset.toUpperCase()}`, W - 44, 78);
-  ctx.textAlign = "left";
-}
-
-// ============================================================================
-// Scene 2: Live Retro UI / Terminal (tests crisp text, phosphor orbs, waves)
+// Top Panel: Live Retro UI / Terminal (tests crisp text, phosphor orbs, waves)
 // ============================================================================
 const uiState = {
   orbs: [
@@ -791,7 +672,7 @@ function drawLiveUiScene(ctx, W, H, t, dt) {
     ctx.stroke();
   }
 
-  // Bouncing orbs
+  // Bouncing phosphor orbs
   ctx.fillStyle = "#09131c";
   ctx.fillRect(666, 96, 578, 290);
   ctx.strokeStyle = "#4ade80";
@@ -860,13 +741,12 @@ function drawLiveUiScene(ctx, W, H, t, dt) {
 }
 
 // ============================================================================
-// Scene 3: Broadcast Calibration Test Card (curvature, RGB convergence, trails)
+// Bottom Panel: Broadcast Calibration Test Card (curvature, convergence, trails)
 // ============================================================================
 function drawTestCardScene(ctx, W, H, t) {
   ctx.fillStyle = "#18181b";
   ctx.fillRect(0, 0, W, H);
 
-  // Outer checkerboard border (shows overscan & barrel curvature)
   const cell = 32;
   for (let x = 0; x < W; x += cell) {
     ctx.fillStyle = ((x / cell) & 1) ? "#e4e4e7" : "#18181b";
@@ -879,7 +759,6 @@ function drawTestCardScene(ctx, W, H, t) {
     ctx.fillRect(W - cell, y, cell, cell);
   }
 
-  // Calibration grid
   ctx.strokeStyle = "rgba(255,255,255,0.45)";
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -887,14 +766,12 @@ function drawTestCardScene(ctx, W, H, t) {
   for (let y = cell; y < H; y += 64) { ctx.moveTo(cell, y); ctx.lineTo(W - cell, y); }
   ctx.stroke();
 
-  // Center PM5544-style circle
   const cx = W / 2, cy = H / 2, R = 276;
   ctx.save();
   ctx.beginPath();
   ctx.arc(cx, cy, R, 0, Math.PI * 2);
   ctx.clip();
 
-  // Top color bars
   const colors = ["#e5e5e5", "#facc15", "#22d3ee", "#22c55e", "#e879f9", "#ef4444", "#2563eb"];
   const cw = (R * 2) / colors.length;
   colors.forEach((c, i) => {
@@ -902,7 +779,6 @@ function drawTestCardScene(ctx, W, H, t) {
     ctx.fillRect(cx - R + i * cw, cy - R, cw + 1, R * 0.72);
   });
 
-  // High-frequency vertical frequency gratings (tests scanlines & shadow mask)
   ctx.fillStyle = "#111";
   ctx.fillRect(cx - R, cy - R * 0.28, R * 2, R * 0.42);
   for (let gx = cx - R; gx < cx + R; gx += 6) {
@@ -910,7 +786,6 @@ function drawTestCardScene(ctx, W, H, t) {
     ctx.fillRect(gx, cy - R * 0.28, 3, R * 0.42);
   }
 
-  // Center convergence band + crosshair
   ctx.fillStyle = "#09090b";
   ctx.fillRect(cx - R, cy + R * 0.14, R * 2, R * 0.34);
   ctx.strokeStyle = "#ffffff";
@@ -922,7 +797,6 @@ function drawTestCardScene(ctx, W, H, t) {
   ctx.lineTo(cx, cy + R);
   ctx.stroke();
 
-  // 8-step grayscale ramp (tests filmic tonemapping & black lift)
   for (let i = 0; i < 8; i++) {
     const g = Math.round((i / 7) * 255);
     ctx.fillStyle = `rgb(${g},${g},${g})`;
@@ -930,21 +804,18 @@ function drawTestCardScene(ctx, W, H, t) {
   }
   ctx.restore();
 
-  // Crisp circle rim
   ctx.strokeStyle = "#ffffff";
   ctx.lineWidth = 4;
   ctx.beginPath();
   ctx.arc(cx, cy, R, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Sweeping phosphor persistence bar on left & right margins
   const sweepY = cell + 24 + ((t * 260) % (H - cell * 2 - 64));
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(cell + 26, sweepY, 180, 14);
   ctx.fillStyle = "#4ade80";
   ctx.fillRect(W - cell - 206, H - sweepY, 180, 14);
 
-  // Label plate
   ctx.fillStyle = "#000000";
   ctx.fillRect(cx - 170, cy - 22, 340, 44);
   ctx.strokeStyle = "#ffffff";
@@ -960,7 +831,7 @@ function drawTestCardScene(ctx, W, H, t) {
 // ============================================================================
 // Source switching, file drop, webcam & controls
 // ============================================================================
-function setCanvasSize(w, h) {
+function setPrimarySize(w, h) {
   renderer.resize(w, h);
   if (origCanvas.width !== w) origCanvas.width = w;
   if (origCanvas.height !== h) origCanvas.height = h;
@@ -974,9 +845,13 @@ function updateBadges() {
       : renderer.halfResHalation
       ? "Opt 5-Pass"
       : "Opt 6-Pass";
-  document.getElementById("badge-right").textContent =
-    `WEBGL2 CRT (${modeLabel} · ${currentPreset})`;
+  const topPrefix = currentTab === "uitest" ? "LIVE UI — " : "";
+  document.getElementById("badge-left-top").textContent = `${topPrefix}ORIGINAL`;
+  document.getElementById("badge-right-top").textContent = `${topPrefix}WEBGL2 CRT (${modeLabel} · ${currentPreset})`;
+  document.getElementById("badge-right-bottom").textContent = `TEST CARD — WEBGL2 CRT (${modeLabel} · ${currentPreset})`;
+
   document.getElementById("pane-orig").classList.toggle("hidden", !sideBySide);
+  document.getElementById("pane-orig-2").classList.toggle("hidden", !sideBySide);
   document.getElementById("btn-sbs").classList.toggle("active", sideBySide);
   document.getElementById("btn-sbs").textContent = `Side-by-Side: ${sideBySide ? "ON" : "OFF"}`;
 }
@@ -999,7 +874,7 @@ async function startWebcam() {
     });
     camVideo.srcObject = camStream;
     await camVideo.play();
-    setCanvasSize(camVideo.videoWidth || 1280, camVideo.videoHeight || 720);
+    setPrimarySize(camVideo.videoWidth || 1280, camVideo.videoHeight || 720);
     renderer.resetHistory();
     document.getElementById("webcam-overlay").classList.remove("visible");
     document.getElementById("btn-webcam-toggle").textContent = "Stop Webcam";
@@ -1018,7 +893,7 @@ function loadUserFile(file) {
     img.onload = () => {
       userImage = img;
       userMediaKind = "image";
-      setCanvasSize(Math.min(1920, img.naturalWidth), Math.min(1080, img.naturalHeight));
+      setPrimarySize(Math.min(1920, img.naturalWidth), Math.min(1080, img.naturalHeight));
       renderer.resetHistory();
       setTab("file");
     };
@@ -1028,7 +903,7 @@ function loadUserFile(file) {
     userMediaKind = "video";
     userVideo.src = url;
     userVideo.onloadedmetadata = () => {
-      setCanvasSize(userVideo.videoWidth || 1280, userVideo.videoHeight || 720);
+      setPrimarySize(userVideo.videoWidth || 1280, userVideo.videoHeight || 720);
       renderer.resetHistory();
     };
     userVideo.play().catch(() => {});
@@ -1042,7 +917,9 @@ function setTab(tab) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
 
   const isBench = tab === "bench";
+  const isUiTest = tab === "uitest";
   document.getElementById("stage-wrap").style.display = isBench ? "none" : "flex";
+  document.getElementById("row-bottom").classList.toggle("hidden", !isUiTest);
   document.getElementById("bench-panel").classList.toggle("visible", isBench);
   document.getElementById("btn-play").style.display = isBench || tab === "webcam" ? "none" : "";
   document.getElementById("btn-sbs").style.display = isBench ? "none" : "";
@@ -1052,9 +929,10 @@ function setTab(tab) {
   document.getElementById("file-overlay").classList.toggle("visible", tab === "file" && !userMediaKind);
   document.getElementById("webcam-overlay").classList.toggle("visible", tab === "webcam" && !camStream);
 
-  if (tab === "arcade" || tab === "ui" || tab === "testcard") {
-    setCanvasSize(1280, 720);
-    renderer.resetHistory();
+  if (isUiTest) {
+    setPrimarySize(1280, 720);
+    renderer2.resize(1280, 720);
+    for (const r of allRenderers) r.resetHistory();
   }
   updateBadges();
 }
@@ -1090,7 +968,6 @@ document.getElementById("btn-webcam-toggle").addEventListener("click", () => {
   }
 });
 
-// Drag-and-drop video/image anywhere on stage
 const stageWrap = document.getElementById("stage-wrap");
 stageWrap.addEventListener("dragover", (e) => { e.preventDefault(); stageWrap.classList.add("drag-over"); });
 stageWrap.addEventListener("dragleave", () => stageWrap.classList.remove("drag-over"));
@@ -1105,8 +982,11 @@ document.getElementById("preset-grid").addEventListener("click", (e) => {
   if (!btn) return;
   currentPreset = btn.dataset.preset;
   document.querySelectorAll("#preset-grid button").forEach((b) => b.classList.toggle("active", b === btn));
-  renderer.setParams(cloneParams(currentPreset));
-  renderer.resetHistory();
+  const next = cloneParams(currentPreset);
+  for (const r of allRenderers) {
+    r.setParams(next);
+    r.resetHistory();
+  }
   syncSliders();
   updateBadges();
 });
@@ -1115,7 +995,7 @@ document.getElementById("mode-grid").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-mode]");
   if (!btn) return;
   document.querySelectorAll("#mode-grid button").forEach((b) => b.classList.toggle("active", b === btn));
-  renderer.setMode(btn.dataset.mode, btn.dataset.half === "1");
+  for (const r of allRenderers) r.setMode(btn.dataset.mode, btn.dataset.half === "1");
   updateBadges();
 });
 
@@ -1125,7 +1005,7 @@ document.getElementById("btn-copy-json").addEventListener("click", async () => {
     await navigator.clipboard.writeText(json);
     const el = document.getElementById("btn-copy-json");
     el.textContent = "Copied!";
-    setTimeout(() => { el.textContent = "Copy JSON"; }, 1200);
+    setTimeout(() => { el.textContent = "Copy JSON Preset"; }, 1200);
   } catch {
     console.log(json);
   }
@@ -1140,8 +1020,11 @@ document.getElementById("btn-dl-json").addEventListener("click", () => {
 });
 
 document.getElementById("btn-reset").addEventListener("click", () => {
-  renderer.setParams(cloneParams(currentPreset));
-  renderer.resetHistory();
+  const next = cloneParams(currentPreset);
+  for (const r of allRenderers) {
+    r.setParams(next);
+    r.resetHistory();
+  }
   syncSliders();
 });
 
@@ -1163,7 +1046,7 @@ async function runFullBenchmark() {
   ]) {
     testCanvas.width = w;
     testCanvas.height = h;
-    drawArcadeScene(testCtx, w, h, 2.5, 1 / 60);
+    drawTestCardScene(testCtx, w, h, 2.5);
     renderer.resize(w, h);
     for (const [m, hf] of [["baseline", false], ["optimized", false], ["optimized", true]]) {
       renderer.setMode(m, hf);
@@ -1203,9 +1086,12 @@ async function runFullBenchmark() {
     }
   }
 
-  renderer.setParams(cloneParams(currentPreset));
-  renderer.setMode("optimized", true);
-  setCanvasSize(1280, 720);
+  const restore = cloneParams(currentPreset);
+  for (const r of allRenderers) {
+    r.setParams(restore);
+    r.setMode("optimized", true);
+  }
+  setPrimarySize(1280, 720);
   statusEl.textContent = "Complete";
   return results;
 }
@@ -1228,46 +1114,49 @@ function tick(now) {
 
   const t0 = performance.now();
   let passes = 0;
-  let activeSource = null;
-  let sourceDirty = true;
-  let mediaTime = simTime;
   let decayOverride = renderer.params.phosphor_decay > 0
     ? Math.pow(renderer.params.phosphor_decay, dt * 30.0)
     : 0.0;
 
-  if (currentTab === "arcade") {
-    drawArcadeScene(srcCtx, srcCanvas.width, srcCanvas.height, simTime, playing ? dt : 0);
-    activeSource = srcCanvas;
-  } else if (currentTab === "ui") {
-    drawLiveUiScene(srcCtx, srcCanvas.width, srcCanvas.height, simTime, playing ? dt : 0);
-    activeSource = srcCanvas;
-  } else if (currentTab === "testcard") {
-    drawTestCardScene(srcCtx, srcCanvas.width, srcCanvas.height, simTime);
-    activeSource = srcCanvas;
-  } else if (currentTab === "file") {
-    if (userMediaKind === "image" && userImage) {
-      activeSource = userImage;
-      sourceDirty = !renderer.hasRenderedPrePasses;
-    } else if (userMediaKind === "video" && userVideo.readyState >= 2) {
-      const hasRVFC = "requestVideoFrameCallback" in userVideo;
+  if (currentTab === "uitest") {
+    drawLiveUiScene(srcUiCtx, srcUiCanvas.width, srcUiCanvas.height, simTime, playing ? dt : 0);
+    drawTestCardScene(srcCardCtx, srcCardCanvas.width, srcCardCanvas.height, simTime);
+    if (sideBySide) {
+      origCtx.drawImage(srcUiCanvas, 0, 0, origCanvas.width, origCanvas.height);
+      origCtx2.drawImage(srcCardCanvas, 0, 0, origCanvas2.width, origCanvas2.height);
+    }
+    passes = renderer.render(srcUiCanvas, simTime, { sourceDirty: true, decayOverride });
+    renderer2.render(srcCardCanvas, simTime, { sourceDirty: true, decayOverride });
+  } else {
+    let activeSource = null;
+    let sourceDirty = true;
+    let mediaTime = simTime;
+
+    if (currentTab === "file") {
+      if (userMediaKind === "image" && userImage) {
+        activeSource = userImage;
+        sourceDirty = !renderer.hasRenderedPrePasses;
+      } else if (userMediaKind === "video" && userVideo.readyState >= 2) {
+        const hasRVFC = "requestVideoFrameCallback" in userVideo;
+        sourceDirty = !hasRVFC || videoFrameVersion !== lastUploadedVersion;
+        if (sourceDirty) lastUploadedVersion = videoFrameVersion;
+        activeSource = sourceDirty ? userVideo : null;
+        mediaTime = userVideo.currentTime;
+        decayOverride = undefined;
+      }
+    } else if (currentTab === "webcam" && camStream && camVideo.readyState >= 2) {
+      const hasRVFC = "requestVideoFrameCallback" in camVideo;
       sourceDirty = !hasRVFC || videoFrameVersion !== lastUploadedVersion;
       if (sourceDirty) lastUploadedVersion = videoFrameVersion;
-      activeSource = sourceDirty ? userVideo : null;
-      mediaTime = userVideo.currentTime;
-      decayOverride = undefined; // Tick once per decoded video frame
+      activeSource = sourceDirty ? camVideo : null;
     }
-  } else if (currentTab === "webcam" && camStream && camVideo.readyState >= 2) {
-    const hasRVFC = "requestVideoFrameCallback" in camVideo;
-    sourceDirty = !hasRVFC || videoFrameVersion !== lastUploadedVersion;
-    if (sourceDirty) lastUploadedVersion = videoFrameVersion;
-    activeSource = sourceDirty ? camVideo : null;
-  }
 
-  if (activeSource || renderer.hasRenderedPrePasses) {
-    if (sideBySide && activeSource) {
-      origCtx.drawImage(activeSource, 0, 0, origCanvas.width, origCanvas.height);
+    if (activeSource || renderer.hasRenderedPrePasses) {
+      if (sideBySide && activeSource) {
+        origCtx.drawImage(activeSource, 0, 0, origCanvas.width, origCanvas.height);
+      }
+      passes = renderer.render(activeSource, mediaTime, { sourceDirty, decayOverride });
     }
-    passes = renderer.render(activeSource, mediaTime, { sourceDirty, decayOverride });
   }
 
   cpuAccum += performance.now() - t0;
@@ -1289,7 +1178,7 @@ function tick(now) {
 updateBadges();
 requestAnimationFrame(tick);
 
-window.__crtPlayground = { renderer, setTab, runFullBenchmark };
+window.__crtPlayground = { renderer, renderer2, setTab, runFullBenchmark };
 </script>
 </body>
 </html>

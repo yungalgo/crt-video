@@ -25,9 +25,9 @@ Getting an authentic CRT look on a video is surprisingly hard. Most quick filter
 
 Open **[yungalgo.github.io/crt-video](https://yungalgo.github.io/crt-video/)** to try the shader immediately in your browser:
 
-- Switch between built-in **Arcade**, **Live UI**, and **Broadcast Test Card** scenes, **drop your own local video or image**, or test with your **Webcam**.
+- Preview on the built-in **Live UI & Broadcast Test Card** view (stacked live), **drop your own local video or image**, or test with your **Webcam**.
 - Toggle **Side-by-Side** (Original vs. WebGL2 CRT), switch presets, tweak every shader slider live, or run the built-in **720p / 1080p / 4K GPU benchmark**.
-- Click **Copy JSON** or **Download** to export a config file for `crt-video input.mp4 --config crt.json`.
+- Click **Copy JSON Preset** or **Download** to export a config file for `crt-video input.mp4 --config crt.json`.
 
 Run the playground locally with no build step:
 
