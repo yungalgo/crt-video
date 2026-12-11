@@ -1,0 +1,1295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>crt-video — Live WebGL2 CRT Playground</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0d10'/%3E%3Crect x='5' y='7' width='22' height='18' rx='4' fill='none' stroke='%234ade80' stroke-width='2.5'/%3E%3Cline x1='8' y1='13' x2='24' y2='13' stroke='%234ade80' stroke-opacity='0.5'/%3E%3Cline x1='8' y1='19' x2='24' y2='19' stroke='%234ade80' stroke-opacity='0.5'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    --bg: #0b0d10;
+    --panel: #12161c;
+    --panel-2: #181e27;
+    --border: #252e3b;
+    --text: #e6edf3;
+    --muted: #8b98a9;
+    --accent: #4ade80;
+    --accent-2: #38bdf8;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    height: 100%;
+    overflow: hidden;
+  }
+  .app {
+    display: grid;
+    grid-template-rows: 52px 1fr;
+    grid-template-columns: 1fr 312px;
+    height: 100vh;
+  }
+  header {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.02em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+    color: var(--text);
+    text-decoration: none;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+  }
+  .tabs {
+    display: flex;
+    gap: 3px;
+    background: var(--bg);
+    padding: 4px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+  }
+  .tab {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active {
+    background: var(--panel-2);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .hud {
+    margin-left: auto;
+    display: flex;
+    gap: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+    align-items: center;
+  }
+  .hud b { color: var(--accent); font-weight: 600; }
+  .hud a {
+    color: var(--muted);
+    text-decoration: none;
+    border: 1px solid var(--border);
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-family: inherit;
+  }
+  .hud a:hover { color: var(--text); border-color: #3a485c; }
+
+  main {
+    display: flex;
+    flex-direction: column;
+    padding: 14px;
+    gap: 10px;
+    overflow: hidden;
+    min-width: 0;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+  }
+  .btn:hover { border-color: #3a485c; }
+  .btn.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: rgba(74, 222, 128, 0.08);
+  }
+  .btn.primary {
+    background: var(--accent);
+    color: #051109;
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .hint {
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .stage-wrap {
+    flex: 1;
+    display: flex;
+    gap: 12px;
+    min-height: 0;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+  .stage-wrap.drag-over::after {
+    content: "Drop video or image to preview with WebGL2 CRT (100% local)";
+    position: absolute;
+    inset: 0;
+    background: rgba(11, 13, 16, 0.88);
+    border: 2px dashed var(--accent);
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--accent);
+    z-index: 10;
+  }
+  .pane {
+    position: relative;
+    flex: 1;
+    height: 100%;
+    background: #000;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .pane.hidden { display: none; }
+  .pane canvas {
+    max-width: 100%;
+    max-height: 100%;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+  .badge {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    background: rgba(8, 10, 14, 0.82);
+    backdrop-filter: blur(6px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    letter-spacing: 0.02em;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .badge.green { color: var(--accent); border-color: rgba(74, 222, 128, 0.35); }
+  .badge.blue { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.35); }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 0;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: rgba(11, 13, 16, 0.92);
+    z-index: 4;
+    text-align: center;
+    padding: 24px;
+  }
+  .drop-overlay.visible { display: flex; }
+  .drop-overlay p { margin: 0; color: var(--muted); max-width: 360px; }
+
+  .bench-panel {
+    display: none;
+    flex: 1;
+    flex-direction: column;
+    gap: 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    overflow: auto;
+  }
+  .bench-panel.visible { display: flex; }
+  .bench-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+  .bench-table th, .bench-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .bench-table th { color: var(--muted); font-weight: 500; }
+  .bench-table tr.highlight td { color: var(--accent); font-weight: 600; }
+
+  aside {
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .section-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    margin-bottom: 6px;
+    font-weight: 600;
+  }
+  .preset-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+  .mode-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .slider-list { display: flex; flex-direction: column; gap: 7px; }
+  .slider-row {
+    display: grid;
+    grid-template-columns: 112px 1fr 42px;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .slider-row label { color: var(--muted); }
+  .slider-row input[type=range] { width: 100%; accent-color: var(--accent); margin: 0; }
+  .slider-row .val {
+    text-align: right;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--text);
+  }
+  .stats-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px 10px;
+  }
+  .stats-box span { color: var(--muted); }
+  .stats-box b { color: var(--text); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cli-snippet {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--accent-2);
+    word-break: break-all;
+  }
+  .hidden-media {
+    position: fixed;
+    width: 1px;
+    height: 1px;
+    opacity: 0.001;
+    pointer-events: none;
+    left: -9999px;
+  }
+  @media (max-width: 960px) {
+    html, body { overflow: auto; }
+    .app { grid-template-columns: 1fr; grid-template-rows: auto auto auto; height: auto; }
+    header { flex-wrap: wrap; padding: 10px 12px; }
+    .hud { margin-left: 0; }
+    .stage-wrap { min-height: 360px; flex-direction: column; }
+    aside { border-left: 0; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <a class="brand" href="https://github.com/yungalgo/crt-video" target="_blank" rel="noreferrer">
+      <span class="dot"></span>crt-video
+    </a>
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-tab="arcade">Arcade</button>
+      <button class="tab" data-tab="ui">Live UI</button>
+      <button class="tab" data-tab="testcard">Test Card</button>
+      <button class="tab" data-tab="file">Your Video / Image</button>
+      <button class="tab" data-tab="webcam">Webcam</button>
+      <button class="tab" data-tab="bench">Benchmark</button>
+    </div>
+    <div class="hud">
+      <span>FPS <b id="hud-fps">--</b></span>
+      <span>CPU <b id="hud-cpu">--</b></span>
+      <span>Passes <b id="hud-passes">--</b></span>
+      <a href="https://github.com/yungalgo/crt-video" target="_blank" rel="noreferrer">GitHub ↗</a>
+    </div>
+  </header>
+
+  <main>
+    <div class="toolbar">
+      <button class="btn" id="btn-play">Pause</button>
+      <button class="btn active" id="btn-sbs">Side-by-Side: ON</button>
+      <label class="btn" id="btn-file-wrap" style="display:none">
+        Choose Video or Image
+        <input type="file" id="file-input" accept="video/*,image/*" style="display:none" />
+      </label>
+      <button class="btn" id="btn-webcam-toggle" style="display:none">Start Webcam</button>
+      <button class="btn primary" id="btn-run-bench" style="display:none">Run 720p / 1080p / 4K GPU Benchmark</button>
+      <span class="hint" id="toolbar-hint">Tip: drag &amp; drop any video or image anywhere onto the screen</span>
+    </div>
+
+    <div class="stage-wrap" id="stage-wrap">
+      <div class="pane" id="pane-orig">
+        <div class="badge blue" id="badge-left">ORIGINAL (Unfiltered)</div>
+        <canvas id="orig-canvas" width="1280" height="720"></canvas>
+      </div>
+      <div class="pane" id="pane-crt">
+        <div class="badge green" id="badge-right">WEBGL2 CRT (Opt 5-Pass · classic)</div>
+        <canvas id="gl-canvas" width="1280" height="720"></canvas>
+      </div>
+
+      <div class="drop-overlay" id="file-overlay">
+        <strong style="font-size:15px">Load a local video or image</strong>
+        <p>Runs 100% locally on your GPU via WebGL2—nothing is uploaded to any server.</p>
+        <label class="btn primary" style="cursor:pointer">
+          Pick Video / Image
+          <input type="file" id="file-input-overlay" accept="video/*,image/*" style="display:none" />
+        </label>
+      </div>
+
+      <div class="drop-overlay" id="webcam-overlay">
+        <strong style="font-size:15px">Live Webcam CRT</strong>
+        <p id="webcam-msg">Feed your camera straight through the multi-pass WebGL2 CRT shader. Nothing leaves your browser.</p>
+        <button class="btn primary" id="btn-webcam-start">Enable Camera</button>
+      </div>
+    </div>
+
+    <div class="bench-panel" id="bench-panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+        <div>
+          <strong>WebGL2 GPU Throughput Benchmark (720p / 1080p / 4K)</strong>
+          <div style="color:var(--muted);font-size:12px;margin-top:2px">
+            Runs back-to-back GPU-synced frames on your hardware comparing Baseline 1:1 vs. Optimized 5-Pass, 30fps-on-60Hz dirty-skip, and Clean preset.
+          </div>
+        </div>
+        <span id="bench-status" style="color:var(--accent);font-family:monospace">Ready</span>
+      </div>
+      <table class="bench-table">
+        <thead>
+          <tr>
+            <th>Resolution</th>
+            <th>Configuration</th>
+            <th>Avg Passes</th>
+            <th>GPU ms/f</th>
+            <th>Max GPU FPS</th>
+            <th>Speedup</th>
+          </tr>
+        </thead>
+        <tbody id="bench-tbody">
+          <tr><td colspan="6" style="color:var(--muted)">Click "Run 720p / 1080p / 4K GPU Benchmark" above to test your GPU.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <aside>
+    <div>
+      <div class="section-title">Preset</div>
+      <div class="preset-grid" id="preset-grid">
+        <button class="btn active" data-preset="classic">Classic</button>
+        <button class="btn" data-preset="subtle">Subtle</button>
+        <button class="btn" data-preset="arcade">Arcade</button>
+        <button class="btn" data-preset="clean">Clean</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">WebGL2 Engine</div>
+      <div class="mode-grid" id="mode-grid">
+        <button class="btn active" data-mode="optimized" data-half="1">Opt 5-Pass</button>
+        <button class="btn" data-mode="optimized" data-half="0">Opt 6-Pass</button>
+        <button class="btn" data-mode="baseline" data-half="0">Baseline 1:1</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Telemetry</div>
+      <div class="stats-box">
+        <span>GPU</span><b id="st-gpu" title="">WebGL2</b>
+        <span>Resolution</span><b id="st-res">1280×720</b>
+        <span>Active Passes</span><b id="st-passes">5</b>
+        <span>CPU Submit</span><b id="st-cpu">--</b>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">CRT Shader Controls</div>
+      <div class="slider-list" id="slider-list"></div>
+    </div>
+
+    <div style="margin-top:auto;display:flex;flex-direction:column;gap:8px">
+      <div class="section-title" style="margin-bottom:0">Use in Offline CLI</div>
+      <div class="cli-snippet">crt-video in.mp4 --config crt.json</div>
+      <div style="display:flex;gap:6px">
+        <button class="btn primary" id="btn-copy-json" style="flex:1">Copy JSON</button>
+        <button class="btn" id="btn-dl-json">Download</button>
+        <button class="btn" id="btn-reset">Reset</button>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<video id="user-video" class="hidden-media" muted loop playsinline></video>
+<video id="cam-video" class="hidden-media" muted playsinline></video>
+<canvas id="src-canvas" class="hidden-media" width="1280" height="720"></canvas>
+
+<script type="module">
+import { CrtWebGLRenderer, cloneParams, exportConfigJson } from "./crt-webgl.js";
+
+const SLIDERS = [
+  ["curvature", "Curvature", 0, 1.2, 0.01],
+  ["phosphor_decay", "Phosphor Decay", 0, 0.99, 0.01],
+  ["phosphor_blend", "Phosphor Blend", 0, 1.0, 0.01],
+  ["aberration", "Aberration", 0, 2.5, 0.05],
+  ["ghosting", "Ghosting", 0, 0.5, 0.01],
+  ["scanlines", "Scanlines", 0, 1.0, 0.01],
+  ["shadow_mask", "Shadow Mask", 0, 0.6, 0.01],
+  ["vignette", "Vignette", 0, 1.0, 0.01],
+  ["noise", "RF Noise", 0, 0.08, 0.001],
+  ["flicker", "Flicker", 0, 0.03, 0.001],
+  ["blur_radius", "Blur Radius", 0, 3.0, 0.05],
+  ["softness_radius", "Softness", 0, 1.0, 0.01],
+  ["brightness", "Brightness", 0.5, 2.0, 0.01],
+  ["reference_height", "Ref Height", 0, 1080, 10],
+];
+
+const glCanvas = document.getElementById("gl-canvas");
+const origCanvas = document.getElementById("orig-canvas");
+const origCtx = origCanvas.getContext("2d");
+const srcCanvas = document.getElementById("src-canvas");
+const srcCtx = srcCanvas.getContext("2d");
+const userVideo = document.getElementById("user-video");
+const camVideo = document.getElementById("cam-video");
+
+const urlParams = new URLSearchParams(location.search);
+const renderer = new CrtWebGLRenderer(glCanvas, {
+  preset: "classic",
+  mode: "optimized",
+  halfResHalation: true,
+  preserveDrawingBuffer: urlParams.get("preserve") === "1",
+});
+
+const gpuEl = document.getElementById("st-gpu");
+gpuEl.textContent = renderer.rendererName.replace(/^ANGLE \((.*)\)$/, "$1");
+gpuEl.title = renderer.rendererName;
+
+let currentTab = "arcade";
+let currentPreset = "classic";
+let sideBySide = true;
+let playing = true;
+let userMediaKind = null; // "video" | "image" | null
+let userImage = null;
+let camStream = null;
+let videoFrameVersion = 0;
+let lastUploadedVersion = -1;
+
+function hookRVFC(videoEl) {
+  if (!("requestVideoFrameCallback" in videoEl)) return;
+  const onFrame = () => {
+    videoFrameVersion++;
+    videoEl.requestVideoFrameCallback(onFrame);
+  };
+  videoEl.requestVideoFrameCallback(onFrame);
+}
+hookRVFC(userVideo);
+hookRVFC(camVideo);
+
+// Build sliders
+const sliderInputs = {};
+const sliderList = document.getElementById("slider-list");
+for (const [key, label, min, max, step] of SLIDERS) {
+  const row = document.createElement("div");
+  row.className = "slider-row";
+  row.innerHTML = `<label>${label}</label><input type="range" min="${min}" max="${max}" step="${step}" /><span class="val"></span>`;
+  const input = row.querySelector("input");
+  const valEl = row.querySelector(".val");
+  input.addEventListener("input", () => {
+    const v = Number(input.value);
+    renderer.setParams({ [key]: v });
+    valEl.textContent = step < 0.01 ? v.toFixed(3) : step < 1 ? v.toFixed(2) : String(v);
+  });
+  sliderInputs[key] = { input, valEl, step };
+  sliderList.appendChild(row);
+}
+
+function syncSliders() {
+  for (const [key, { input, valEl, step }] of Object.entries(sliderInputs)) {
+    const v = renderer.params[key];
+    input.value = v;
+    valEl.textContent = step < 0.01 ? v.toFixed(3) : step < 1 ? v.toFixed(2) : String(v);
+  }
+}
+syncSliders();
+
+// Shared interactive pointer state
+const ptr = { x: 640, y: 360, active: false, ripples: [] };
+function updatePointer(e) {
+  const rect = e.currentTarget.getBoundingClientRect();
+  ptr.x = ((e.clientX - rect.left) / rect.width) * srcCanvas.width;
+  ptr.y = ((e.clientY - rect.top) / rect.height) * srcCanvas.height;
+  ptr.active = true;
+}
+glCanvas.addEventListener("pointermove", updatePointer);
+glCanvas.addEventListener("pointerdown", (e) => {
+  updatePointer(e);
+  ptr.ripples.push({ x: ptr.x, y: ptr.y, r: 8, alpha: 1.0 });
+  uiState.logs.push(`[EVNT] PULSE AT (${ptr.x | 0}, ${ptr.y | 0}) · PRESET=${currentPreset.toUpperCase()}`);
+  if (uiState.logs.length > 9) uiState.logs.shift();
+});
+
+// ============================================================================
+// Scene 1: Procedural Retro Arcade / Synthwave (shows glow, trails, curvature)
+// ============================================================================
+const stars = Array.from({ length: 110 }, (_, i) => ({
+  x: ((i * 197.3) % 1280),
+  y: ((i * 83.7) % 360),
+  r: 1 + (i % 3) * 0.7,
+  speed: 0.4 + (i % 5) * 0.25,
+}));
+const bolts = [];
+let nextBoltAt = 0;
+
+function drawArcadeScene(ctx, W, H, t, dt) {
+  const horizon = H * 0.54;
+  // Sky gradient
+  const sky = ctx.createLinearGradient(0, 0, 0, horizon);
+  sky.addColorStop(0, "#070316");
+  sky.addColorStop(0.55, "#1f083d");
+  sky.addColorStop(1, "#6b1557");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, horizon);
+
+  // Twinkling starfield
+  for (const s of stars) {
+    const a = 0.45 + 0.55 * Math.sin(t * 2.5 * s.speed + s.x);
+    ctx.fillStyle = `rgba(224, 242, 254, ${a.toFixed(2)})`;
+    ctx.fillRect(s.x, s.y, s.r * 1.5, s.r * 1.5);
+  }
+
+  // Banded retro sun
+  const sunX = W * 0.5;
+  const sunY = horizon - 38;
+  const sunR = 128;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+  ctx.clip();
+  const sunGrad = ctx.createLinearGradient(sunX, sunY - sunR, sunX, sunY + sunR);
+  sunGrad.addColorStop(0, "#fef08a");
+  sunGrad.addColorStop(0.45, "#fb923c");
+  sunGrad.addColorStop(1, "#ec4899");
+  ctx.fillStyle = sunGrad;
+  ctx.fillRect(sunX - sunR, sunY - sunR, sunR * 2, sunR * 2);
+  ctx.fillStyle = "#3b0a45";
+  for (let i = 0; i < 6; i++) {
+    const sy = sunY + 12 + i * 20;
+    ctx.fillRect(sunX - sunR, sy, sunR * 2, 3 + i * 1.6);
+  }
+  ctx.restore();
+
+  // Mountain silhouettes
+  ctx.fillStyle = "#120624";
+  ctx.beginPath();
+  ctx.moveTo(0, horizon);
+  const peaks = [0, 95, 220, 360, 480, 620, 770, 910, 1050, 1180, 1280];
+  const heights = [0, 82, 34, 108, 42, 22, 92, 48, 114, 62, 0];
+  for (let i = 0; i < peaks.length; i++) ctx.lineTo(peaks[i], horizon - heights[i]);
+  ctx.lineTo(W, horizon);
+  ctx.closePath();
+  ctx.fill();
+
+  // Perspective scrolling ground grid
+  const ground = ctx.createLinearGradient(0, horizon, 0, H);
+  ground.addColorStop(0, "#19072d");
+  ground.addColorStop(1, "#05020a");
+  ctx.fillStyle = ground;
+  ctx.fillRect(0, horizon, W, H - horizon);
+
+  ctx.strokeStyle = "#e879f9";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  // Vertical perspective lines
+  for (let i = -14; i <= 14; i++) {
+    ctx.moveTo(W * 0.5 + i * 28, horizon);
+    ctx.lineTo(W * 0.5 + i * 210, H);
+  }
+  // Scrolling horizontal lines (exponential perspective)
+  const scroll = (t * 1.8) % 1;
+  for (let i = 0; i < 14; i++) {
+    const p = (i + scroll) / 14;
+    const y = horizon + Math.pow(p, 2.35) * (H - horizon);
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+  }
+  ctx.stroke();
+
+  // Horizon glow line
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, horizon);
+  ctx.lineTo(W, horizon);
+  ctx.stroke();
+
+  // Vector fighter ship (follows mouse if moved, else smooth figure-8 flight)
+  const shipX = ptr.active ? ptr.x : W * 0.5 + Math.sin(t * 1.6) * 320;
+  const shipY = ptr.active ? Math.max(horizon - 30, Math.min(H - 80, ptr.y)) : H * 0.77 + Math.sin(t * 3.2) * 36;
+  const bank = ptr.active ? 0 : Math.cos(t * 1.6) * 0.22;
+
+  if (t >= nextBoltAt) {
+    nextBoltAt = t + 0.24;
+    bolts.push({ x: shipX - 24, y: shipY - 12, vy: -640 });
+    bolts.push({ x: shipX + 24, y: shipY - 12, vy: -640 });
+  }
+  ctx.fillStyle = "#4ade80";
+  for (let i = bolts.length - 1; i >= 0; i--) {
+    const b = bolts[i];
+    b.y += b.vy * dt;
+    if (b.y < horizon - 40) { bolts.splice(i, 1); continue; }
+    ctx.fillRect(b.x - 3, b.y - 14, 6, 26);
+  }
+
+  ctx.save();
+  ctx.translate(shipX, shipY);
+  ctx.rotate(bank);
+  // Thruster flame
+  ctx.fillStyle = "#38bdf8";
+  ctx.beginPath();
+  ctx.moveTo(-12, 20);
+  ctx.lineTo(12, 20);
+  ctx.lineTo(0, 42 + Math.sin(t * 45) * 12);
+  ctx.closePath();
+  ctx.fill();
+  // Ship hull
+  ctx.fillStyle = "#f8fafc";
+  ctx.strokeStyle = "#22d3ee";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, -34);
+  ctx.lineTo(44, 22);
+  ctx.lineTo(14, 14);
+  ctx.lineTo(0, 24);
+  ctx.lineTo(-14, 14);
+  ctx.lineTo(-44, 22);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  // Arcade HUD
+  ctx.fillStyle = "#fde047";
+  ctx.font = "bold 24px Menlo, monospace";
+  ctx.fillText(`1UP  ${String(Math.floor(t * 1250)).padStart(7, "0")}`, 44, 52);
+  ctx.fillStyle = "#4ade80";
+  ctx.textAlign = "right";
+  ctx.fillText(`HI-SCORE  0994200`, W - 44, 52);
+  ctx.fillStyle = "#38bdf8";
+  ctx.font = "bold 16px Menlo, monospace";
+  ctx.fillText(`PRESET: ${currentPreset.toUpperCase()}`, W - 44, 78);
+  ctx.textAlign = "left";
+}
+
+// ============================================================================
+// Scene 2: Live Retro UI / Terminal (tests crisp text, phosphor orbs, waves)
+// ============================================================================
+const uiState = {
+  orbs: [
+    { x: 780, y: 240, vx: 290, vy: 210, r: 22, c: "#4ade80" },
+    { x: 1050, y: 310, vx: -340, vy: 240, r: 18, c: "#38bdf8" },
+    { x: 900, y: 190, vx: 220, vy: -310, r: 17, c: "#f472b6" },
+    { x: 830, y: 340, vx: -260, vy: -190, r: 20, c: "#facc15" },
+  ],
+  logs: [
+    "[BOOT] CRT-VIDEO WEBGL2 COMPOSITOR ONLINE",
+    "[GPU ] 5-PASS MRT PHOSPHOR GRAPH INITIALIZED",
+    "[SYNC] DELTA-TIME PERSISTENCE ACTIVE",
+    "[UI  ] RENDERING LIVE 1280x720 CANVAS FEED",
+    "[TIP ] SWITCH TO 'CLEAN' PRESET FOR CRISP UI DEMOS",
+  ],
+};
+
+function drawLiveUiScene(ctx, W, H, t, dt) {
+  ctx.fillStyle = "#060b10";
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.09)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 40) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for (let y = 0; y <= H; y += 40) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+
+  ctx.fillStyle = "#0e1a24";
+  ctx.fillRect(36, 30, W - 72, 46);
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(36, 30, W - 72, 46);
+  ctx.fillStyle = "#4ade80";
+  ctx.font = "bold 20px Menlo, monospace";
+  ctx.fillText("CRT-OS // LIVE UI & PHOSPHOR TRAIL DECK", 56, 60);
+  ctx.fillStyle = "#e6edf3";
+  ctx.textAlign = "right";
+  ctx.fillText(`T+${t.toFixed(2)}s  |  ${currentPreset.toUpperCase()}`, W - 56, 60);
+  ctx.textAlign = "left";
+
+  // Oscilloscope
+  ctx.fillStyle = "#09131c";
+  ctx.fillRect(36, 96, 610, 290);
+  ctx.strokeStyle = "#22d3ee";
+  ctx.strokeRect(36, 96, 610, 290);
+  ctx.fillStyle = "#7dd3fc";
+  ctx.font = "bold 14px Menlo, monospace";
+  ctx.fillText("CH-1 / CH-2 LIVE OSCILLOSCOPE", 54, 122);
+  for (const [freq, amp, phase, color] of [
+    [0.022, 68, t * 5.2, "#4ade80"],
+    [0.037, 46, -t * 3.8, "#f472b6"],
+  ]) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    for (let x = 0; x <= 570; x += 4) {
+      const y = 248 + Math.sin(x * freq + phase) * amp * Math.sin(x * 0.0055 + t * 1.4);
+      if (x === 0) ctx.moveTo(56 + x, y);
+      else ctx.lineTo(56 + x, y);
+    }
+    ctx.stroke();
+  }
+
+  // Bouncing orbs
+  ctx.fillStyle = "#09131c";
+  ctx.fillRect(666, 96, 578, 290);
+  ctx.strokeStyle = "#4ade80";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(666, 96, 578, 290);
+  ctx.fillStyle = "#86efac";
+  ctx.fillText("PHOSPHOR PERSISTENCE ARENA", 684, 122);
+  for (const o of uiState.orbs) {
+    o.x += o.vx * dt;
+    o.y += o.vy * dt;
+    if (o.x < 666 + o.r + 6) { o.x = 666 + o.r + 6; o.vx = Math.abs(o.vx); }
+    if (o.x > 1244 - o.r - 6) { o.x = 1244 - o.r - 6; o.vx = -Math.abs(o.vx); }
+    if (o.y < 134 + o.r) { o.y = 134 + o.r; o.vy = Math.abs(o.vy); }
+    if (o.y > 386 - o.r - 6) { o.y = 386 - o.r - 6; o.vy = -Math.abs(o.vy); }
+    ctx.fillStyle = o.c;
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Terminal typography
+  ctx.fillStyle = "#09131c";
+  ctx.fillRect(36, 406, 760, 278);
+  ctx.strokeStyle = "#334155";
+  ctx.strokeRect(36, 406, 760, 278);
+  ctx.fillStyle = "#facc15";
+  ctx.font = "bold 15px Menlo, monospace";
+  ctx.fillText("TERMINAL LOG — TEXT & CHROMATIC ABERRATION CHECK", 54, 434);
+  ctx.font = "15px Menlo, monospace";
+  uiState.logs.forEach((line, idx) => {
+    ctx.fillStyle = idx === uiState.logs.length - 1 ? "#4ade80" : "#cbd5e1";
+    ctx.fillText(line, 54, 466 + idx * 24);
+  });
+
+  // Color bars + meters
+  ctx.fillStyle = "#09131c";
+  ctx.fillRect(816, 406, 428, 278);
+  ctx.strokeStyle = "#334155";
+  ctx.strokeRect(816, 406, 428, 278);
+  const bars = ["#ffffff", "#facc15", "#22d3ee", "#4ade80", "#f472b6", "#ef4444", "#3b82f6"];
+  const bw = 390 / bars.length;
+  bars.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(835 + i * bw, 426, bw - 2, 110); });
+  for (let i = 0; i < 3; i++) {
+    const pct = 0.5 + 0.45 * Math.sin(t * (1.8 + i * 0.7) + i);
+    const y = 564 + i * 36;
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(835, y, 390, 20);
+    ctx.fillStyle = ["#4ade80", "#38bdf8", "#f59e0b"][i];
+    ctx.fillRect(835, y, 390 * pct, 20);
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "bold 12px Menlo, monospace";
+    ctx.fillText(`BUS-${i + 1} ${(pct * 100).toFixed(0)}%`, 844, y + 14);
+  }
+
+  for (let i = ptr.ripples.length - 1; i >= 0; i--) {
+    const rp = ptr.ripples[i];
+    rp.r += 320 * dt;
+    rp.alpha -= 1.4 * dt;
+    if (rp.alpha <= 0) { ptr.ripples.splice(i, 1); continue; }
+    ctx.strokeStyle = `rgba(74, 222, 128, ${rp.alpha})`;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+// ============================================================================
+// Scene 3: Broadcast Calibration Test Card (curvature, RGB convergence, trails)
+// ============================================================================
+function drawTestCardScene(ctx, W, H, t) {
+  ctx.fillStyle = "#18181b";
+  ctx.fillRect(0, 0, W, H);
+
+  // Outer checkerboard border (shows overscan & barrel curvature)
+  const cell = 32;
+  for (let x = 0; x < W; x += cell) {
+    ctx.fillStyle = ((x / cell) & 1) ? "#e4e4e7" : "#18181b";
+    ctx.fillRect(x, 0, cell, cell);
+    ctx.fillRect(x, H - cell, cell, cell);
+  }
+  for (let y = 0; y < H; y += cell) {
+    ctx.fillStyle = ((y / cell) & 1) ? "#e4e4e7" : "#18181b";
+    ctx.fillRect(0, y, cell, cell);
+    ctx.fillRect(W - cell, y, cell, cell);
+  }
+
+  // Calibration grid
+  ctx.strokeStyle = "rgba(255,255,255,0.45)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let x = cell; x < W; x += 64) { ctx.moveTo(x, cell); ctx.lineTo(x, H - cell); }
+  for (let y = cell; y < H; y += 64) { ctx.moveTo(cell, y); ctx.lineTo(W - cell, y); }
+  ctx.stroke();
+
+  // Center PM5544-style circle
+  const cx = W / 2, cy = H / 2, R = 276;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.clip();
+
+  // Top color bars
+  const colors = ["#e5e5e5", "#facc15", "#22d3ee", "#22c55e", "#e879f9", "#ef4444", "#2563eb"];
+  const cw = (R * 2) / colors.length;
+  colors.forEach((c, i) => {
+    ctx.fillStyle = c;
+    ctx.fillRect(cx - R + i * cw, cy - R, cw + 1, R * 0.72);
+  });
+
+  // High-frequency vertical frequency gratings (tests scanlines & shadow mask)
+  ctx.fillStyle = "#111";
+  ctx.fillRect(cx - R, cy - R * 0.28, R * 2, R * 0.42);
+  for (let gx = cx - R; gx < cx + R; gx += 6) {
+    ctx.fillStyle = "#f4f4f5";
+    ctx.fillRect(gx, cy - R * 0.28, 3, R * 0.42);
+  }
+
+  // Center convergence band + crosshair
+  ctx.fillStyle = "#09090b";
+  ctx.fillRect(cx - R, cy + R * 0.14, R * 2, R * 0.34);
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx - R, cy + R * 0.31);
+  ctx.lineTo(cx + R, cy + R * 0.31);
+  ctx.moveTo(cx, cy - R);
+  ctx.lineTo(cx, cy + R);
+  ctx.stroke();
+
+  // 8-step grayscale ramp (tests filmic tonemapping & black lift)
+  for (let i = 0; i < 8; i++) {
+    const g = Math.round((i / 7) * 255);
+    ctx.fillStyle = `rgb(${g},${g},${g})`;
+    ctx.fillRect(cx - R + (i * R * 2) / 8, cy + R * 0.48, (R * 2) / 8 + 1, R * 0.52);
+  }
+  ctx.restore();
+
+  // Crisp circle rim
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Sweeping phosphor persistence bar on left & right margins
+  const sweepY = cell + 24 + ((t * 260) % (H - cell * 2 - 64));
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(cell + 26, sweepY, 180, 14);
+  ctx.fillStyle = "#4ade80";
+  ctx.fillRect(W - cell - 206, H - sweepY, 180, 14);
+
+  // Label plate
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(cx - 170, cy - 22, 340, 44);
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(cx - 170, cy - 22, 340, 44);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 20px Menlo, monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(`CRT-VIDEO  ${t.toFixed(1)}s`, cx, cy + 7);
+  ctx.textAlign = "left";
+}
+
+// ============================================================================
+// Source switching, file drop, webcam & controls
+// ============================================================================
+function setCanvasSize(w, h) {
+  renderer.resize(w, h);
+  if (origCanvas.width !== w) origCanvas.width = w;
+  if (origCanvas.height !== h) origCanvas.height = h;
+  document.getElementById("st-res").textContent = `${w}×${h}`;
+}
+
+function updateBadges() {
+  const modeLabel =
+    renderer.mode === "baseline"
+      ? "Baseline 1:1"
+      : renderer.halfResHalation
+      ? "Opt 5-Pass"
+      : "Opt 6-Pass";
+  document.getElementById("badge-right").textContent =
+    `WEBGL2 CRT (${modeLabel} · ${currentPreset})`;
+  document.getElementById("pane-orig").classList.toggle("hidden", !sideBySide);
+  document.getElementById("btn-sbs").classList.toggle("active", sideBySide);
+  document.getElementById("btn-sbs").textContent = `Side-by-Side: ${sideBySide ? "ON" : "OFF"}`;
+}
+
+function stopWebcam() {
+  if (camStream) {
+    camStream.getTracks().forEach((t) => t.stop());
+    camStream = null;
+  }
+  camVideo.srcObject = null;
+  document.getElementById("btn-webcam-toggle").textContent = "Start Webcam";
+}
+
+async function startWebcam() {
+  const msgEl = document.getElementById("webcam-msg");
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    camVideo.srcObject = camStream;
+    await camVideo.play();
+    setCanvasSize(camVideo.videoWidth || 1280, camVideo.videoHeight || 720);
+    renderer.resetHistory();
+    document.getElementById("webcam-overlay").classList.remove("visible");
+    document.getElementById("btn-webcam-toggle").textContent = "Stop Webcam";
+  } catch (err) {
+    msgEl.style.color = "var(--danger)";
+    msgEl.textContent = `Camera unavailable: ${err.message || err}`;
+  }
+}
+
+function loadUserFile(file) {
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  if (file.type.startsWith("image/")) {
+    userVideo.pause();
+    const img = new Image();
+    img.onload = () => {
+      userImage = img;
+      userMediaKind = "image";
+      setCanvasSize(Math.min(1920, img.naturalWidth), Math.min(1080, img.naturalHeight));
+      renderer.resetHistory();
+      setTab("file");
+    };
+    img.src = url;
+  } else {
+    userImage = null;
+    userMediaKind = "video";
+    userVideo.src = url;
+    userVideo.onloadedmetadata = () => {
+      setCanvasSize(userVideo.videoWidth || 1280, userVideo.videoHeight || 720);
+      renderer.resetHistory();
+    };
+    userVideo.play().catch(() => {});
+    setTab("file");
+  }
+}
+
+function setTab(tab) {
+  if (currentTab === "webcam" && tab !== "webcam") stopWebcam();
+  currentTab = tab;
+  document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+
+  const isBench = tab === "bench";
+  document.getElementById("stage-wrap").style.display = isBench ? "none" : "flex";
+  document.getElementById("bench-panel").classList.toggle("visible", isBench);
+  document.getElementById("btn-play").style.display = isBench || tab === "webcam" ? "none" : "";
+  document.getElementById("btn-sbs").style.display = isBench ? "none" : "";
+  document.getElementById("btn-file-wrap").style.display = tab === "file" ? "" : "none";
+  document.getElementById("btn-webcam-toggle").style.display = tab === "webcam" ? "" : "none";
+  document.getElementById("btn-run-bench").style.display = isBench ? "" : "none";
+  document.getElementById("file-overlay").classList.toggle("visible", tab === "file" && !userMediaKind);
+  document.getElementById("webcam-overlay").classList.toggle("visible", tab === "webcam" && !camStream);
+
+  if (tab === "arcade" || tab === "ui" || tab === "testcard") {
+    setCanvasSize(1280, 720);
+    renderer.resetHistory();
+  }
+  updateBadges();
+}
+
+document.getElementById("tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest(".tab");
+  if (btn) setTab(btn.dataset.tab);
+});
+
+document.getElementById("btn-sbs").addEventListener("click", () => {
+  sideBySide = !sideBySide;
+  updateBadges();
+});
+
+document.getElementById("btn-play").addEventListener("click", () => {
+  playing = !playing;
+  document.getElementById("btn-play").textContent = playing ? "Pause" : "Play";
+  if (currentTab === "file" && userMediaKind === "video") {
+    if (playing) userVideo.play().catch(() => {});
+    else userVideo.pause();
+  }
+});
+
+document.getElementById("file-input").addEventListener("change", (e) => loadUserFile(e.target.files?.[0]));
+document.getElementById("file-input-overlay").addEventListener("change", (e) => loadUserFile(e.target.files?.[0]));
+document.getElementById("btn-webcam-start").addEventListener("click", startWebcam);
+document.getElementById("btn-webcam-toggle").addEventListener("click", () => {
+  if (camStream) {
+    stopWebcam();
+    document.getElementById("webcam-overlay").classList.add("visible");
+  } else {
+    startWebcam();
+  }
+});
+
+// Drag-and-drop video/image anywhere on stage
+const stageWrap = document.getElementById("stage-wrap");
+stageWrap.addEventListener("dragover", (e) => { e.preventDefault(); stageWrap.classList.add("drag-over"); });
+stageWrap.addEventListener("dragleave", () => stageWrap.classList.remove("drag-over"));
+stageWrap.addEventListener("drop", (e) => {
+  e.preventDefault();
+  stageWrap.classList.remove("drag-over");
+  loadUserFile(e.dataTransfer?.files?.[0]);
+});
+
+document.getElementById("preset-grid").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-preset]");
+  if (!btn) return;
+  currentPreset = btn.dataset.preset;
+  document.querySelectorAll("#preset-grid button").forEach((b) => b.classList.toggle("active", b === btn));
+  renderer.setParams(cloneParams(currentPreset));
+  renderer.resetHistory();
+  syncSliders();
+  updateBadges();
+});
+
+document.getElementById("mode-grid").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-mode]");
+  if (!btn) return;
+  document.querySelectorAll("#mode-grid button").forEach((b) => b.classList.toggle("active", b === btn));
+  renderer.setMode(btn.dataset.mode, btn.dataset.half === "1");
+  updateBadges();
+});
+
+document.getElementById("btn-copy-json").addEventListener("click", async () => {
+  const json = exportConfigJson(renderer.params);
+  try {
+    await navigator.clipboard.writeText(json);
+    const el = document.getElementById("btn-copy-json");
+    el.textContent = "Copied!";
+    setTimeout(() => { el.textContent = "Copy JSON"; }, 1200);
+  } catch {
+    console.log(json);
+  }
+});
+
+document.getElementById("btn-dl-json").addEventListener("click", () => {
+  const blob = new Blob([exportConfigJson(renderer.params)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `crt-${currentPreset}.json`;
+  a.click();
+});
+
+document.getElementById("btn-reset").addEventListener("click", () => {
+  renderer.setParams(cloneParams(currentPreset));
+  renderer.resetHistory();
+  syncSliders();
+});
+
+// Benchmark Lab
+async function runFullBenchmark() {
+  const statusEl = document.getElementById("bench-status");
+  const tbody = document.getElementById("bench-tbody");
+  statusEl.textContent = "Running GPU benchmarks...";
+  tbody.innerHTML = "";
+  const results = [];
+
+  const testCanvas = document.createElement("canvas");
+  const testCtx = testCanvas.getContext("2d");
+
+  for (const [label, w, h, iters] of [
+    ["1280×720", 1280, 720, 120],
+    ["1920×1080", 1920, 1080, 90],
+    ["3840×2160 (4K)", 3840, 2160, 45],
+  ]) {
+    testCanvas.width = w;
+    testCanvas.height = h;
+    drawArcadeScene(testCtx, w, h, 2.5, 1 / 60);
+    renderer.resize(w, h);
+    for (const [m, hf] of [["baseline", false], ["optimized", false], ["optimized", true]]) {
+      renderer.setMode(m, hf);
+      for (let k = 0; k < 6; k++) renderer.render(testCanvas, k / 30, { sourceDirty: true });
+    }
+    let baselineMs = 1;
+
+    const configs = [
+      { name: "Baseline 1:1 (6 passes, 18 uniforms/f, full-res)", preset: "classic", mode: "baseline", half: false, dirtyEvery: true },
+      { name: "Optimized 6-Pass (bit-exact: 1 uniform/f, early exit, 3-pow)", preset: "classic", mode: "optimized", half: false, dirtyEvery: true },
+      { name: "Optimized 5-Pass (fused ½-res halation + ½-res prev blur)", preset: "classic", mode: "optimized", half: true, dirtyEvery: true },
+      { name: "Optimized 5-Pass + 30fps-on-60Hz Dirty-Skip", preset: "classic", mode: "optimized", half: true, dirtyEvery: false },
+      { name: "Optimized Clean Preset (3 passes, skips MRT)", preset: "clean", mode: "optimized", half: false, dirtyEvery: true },
+    ];
+
+    for (const cfg of configs) {
+      renderer.setParams(cloneParams(cfg.preset));
+      renderer.setMode(cfg.mode, cfg.half);
+      renderer.resetHistory();
+      await new Promise((r) => setTimeout(r, 15));
+      const res = await renderer.benchmark(testCanvas, iters, { sourceDirtyEveryFrame: cfg.dirtyEvery });
+      if (cfg.mode === "baseline") baselineMs = res.msPerFrame;
+      const speedup = baselineMs / res.msPerFrame;
+      results.push({ resolution: label, name: cfg.name, ...res, speedup });
+
+      const tr = document.createElement("tr");
+      if (cfg.mode === "optimized" && cfg.half && !cfg.dirtyEvery) tr.className = "highlight";
+      tr.innerHTML = `
+        <td>${label}</td>
+        <td>${cfg.name}</td>
+        <td>${res.avgPasses.toFixed(1)}</td>
+        <td>${res.msPerFrame.toFixed(3)} ms</td>
+        <td>${res.maxFps.toFixed(0)} fps</td>
+        <td>${speedup.toFixed(2)}×</td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  renderer.setParams(cloneParams(currentPreset));
+  renderer.setMode("optimized", true);
+  setCanvasSize(1280, 720);
+  statusEl.textContent = "Complete";
+  return results;
+}
+document.getElementById("btn-run-bench").addEventListener("click", runFullBenchmark);
+
+// Main loop
+let lastRaf = performance.now();
+let simTime = 0;
+let fpsFrames = 0;
+let fpsLast = performance.now();
+let cpuAccum = 0;
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  if (currentTab === "bench") return;
+
+  const dt = Math.min(0.1, Math.max(0.001, (now - lastRaf) / 1000));
+  lastRaf = now;
+  if (playing) simTime += dt;
+
+  const t0 = performance.now();
+  let passes = 0;
+  let activeSource = null;
+  let sourceDirty = true;
+  let mediaTime = simTime;
+  let decayOverride = renderer.params.phosphor_decay > 0
+    ? Math.pow(renderer.params.phosphor_decay, dt * 30.0)
+    : 0.0;
+
+  if (currentTab === "arcade") {
+    drawArcadeScene(srcCtx, srcCanvas.width, srcCanvas.height, simTime, playing ? dt : 0);
+    activeSource = srcCanvas;
+  } else if (currentTab === "ui") {
+    drawLiveUiScene(srcCtx, srcCanvas.width, srcCanvas.height, simTime, playing ? dt : 0);
+    activeSource = srcCanvas;
+  } else if (currentTab === "testcard") {
+    drawTestCardScene(srcCtx, srcCanvas.width, srcCanvas.height, simTime);
+    activeSource = srcCanvas;
+  } else if (currentTab === "file") {
+    if (userMediaKind === "image" && userImage) {
+      activeSource = userImage;
+      sourceDirty = !renderer.hasRenderedPrePasses;
+    } else if (userMediaKind === "video" && userVideo.readyState >= 2) {
+      const hasRVFC = "requestVideoFrameCallback" in userVideo;
+      sourceDirty = !hasRVFC || videoFrameVersion !== lastUploadedVersion;
+      if (sourceDirty) lastUploadedVersion = videoFrameVersion;
+      activeSource = sourceDirty ? userVideo : null;
+      mediaTime = userVideo.currentTime;
+      decayOverride = undefined; // Tick once per decoded video frame
+    }
+  } else if (currentTab === "webcam" && camStream && camVideo.readyState >= 2) {
+    const hasRVFC = "requestVideoFrameCallback" in camVideo;
+    sourceDirty = !hasRVFC || videoFrameVersion !== lastUploadedVersion;
+    if (sourceDirty) lastUploadedVersion = videoFrameVersion;
+    activeSource = sourceDirty ? camVideo : null;
+  }
+
+  if (activeSource || renderer.hasRenderedPrePasses) {
+    if (sideBySide && activeSource) {
+      origCtx.drawImage(activeSource, 0, 0, origCanvas.width, origCanvas.height);
+    }
+    passes = renderer.render(activeSource, mediaTime, { sourceDirty, decayOverride });
+  }
+
+  cpuAccum += performance.now() - t0;
+  fpsFrames++;
+  if (now - fpsLast >= 350) {
+    const fps = (fpsFrames * 1000) / (now - fpsLast);
+    const avgCpu = cpuAccum / fpsFrames;
+    document.getElementById("hud-fps").textContent = fps.toFixed(0);
+    document.getElementById("hud-cpu").textContent = `${avgCpu.toFixed(2)}ms`;
+    document.getElementById("hud-passes").textContent = String(passes);
+    document.getElementById("st-passes").textContent = String(passes);
+    document.getElementById("st-cpu").textContent = `${avgCpu.toFixed(2)}ms`;
+    fpsFrames = 0;
+    cpuAccum = 0;
+    fpsLast = now;
+  }
+}
+
+updateBadges();
+requestAnimationFrame(tick);
+
+window.__crtPlayground = { renderer, setTab, runFullBenchmark };
+</script>
+</body>
+</html>

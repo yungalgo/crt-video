@@ -1,14 +1,12 @@
 # crt-video
 
-Offline GPU-accelerated CRT video filter written in Rust (`wgpu` + `ffmpeg`).
+GPU-accelerated CRT video filter for both offline rendering (Rust `wgpu` + `ffmpeg`) and live browser playback (zero-dependency WebGL2).
 
-Adds curved CRT glass, phosphor trails, RGB convergence and halation, scanlines, shadow mask, vignette, and RF noise to any video while preserving original timing and audio.
+**[Try the live WebGL2 playground](https://yungalgo.github.io/crt-video/)** (hosted on GitHub Pages, runs 100% locally on your GPU).
 
 | Original | CRT |
 | :---: | :---: |
 | ![Original](docs/demo-original.gif) | ![CRT](docs/demo-crt.gif) |
-
-Runs natively on Metal, Vulkan, and DX12 (with software fallback via `--software-gpu`), hitting ~440 fps at 720p and ~190 fps at 1080p on Apple M3 Pro (`libx264 veryfast`).
 
 ## Why
 
@@ -16,11 +14,42 @@ Getting an authentic CRT look on a video is surprisingly hard. Most quick filter
 
 - **Stock `ffmpeg` filters** are easy to script, but cannot reproduce real multi-pass phosphor trails, halation, or curved-glass optics.
 - **Video editor plugins (After Effects, Resolve, Premiere)** can look great, but they are heavy GUI workflows that do not fit into scripts, batch jobs, or backend pipelines.
-- **WebGL and emulator shaders** look authentic live, but turning them into deterministic offline video means fragile headless-browser or capture hacks that crawl and drop frames.
+- **Browser and emulator shaders** look authentic live, but turning them into deterministic offline video means fragile headless-browser or screen-capture hacks that crawl and drop frames.
 
-`crt-video` gives you the authentic multi-pass look without the heavyweight setup: one fast, repeatable CLI command (or Rust library) for retro game trailers, music and social clips, stylized UI demos (`--preset clean`), or automated video pipelines.
+`crt-video` gives you the same multi-pass CRT shader in two complementary forms that share the exact same presets and JSON config schema:
 
-## Install
+- **Rust CLI & library (`crt-video`):** For deterministic offline renders, scripts, batch jobs, game trailers, stylized UI demos (`--preset clean`), and server/CI pipelines with original audio preserved (~440 fps at 720p, ~190 fps at 1080p on Apple M3 Pro).
+- **WebGL2 playground & ES module (`web/crt-webgl.js`):** For zero-install live preview, interactive parameter tuning (export `crt.json` straight into the CLI), or wrapping live `<video>`, `<canvas>`, and WebRTC streams directly in the browser.
+
+## Live Playground & WebGL2 Module
+
+Open **[yungalgo.github.io/crt-video](https://yungalgo.github.io/crt-video/)** to try the shader immediately in your browser:
+
+- Switch between built-in **Arcade**, **Live UI**, and **Broadcast Test Card** scenes, **drop your own local video or image**, or test with your **Webcam**.
+- Toggle **Side-by-Side** (Original vs. WebGL2 CRT), switch presets, tweak every shader slider live, or run the built-in **720p / 1080p / 4K GPU benchmark**.
+- Click **Copy JSON** or **Download** to export a config file for `crt-video input.mp4 --config crt.json`.
+
+Run the playground locally with no build step:
+
+```sh
+python3 -m http.server -d web 8000
+# open http://localhost:8000
+```
+
+Or import [`web/crt-webgl.js`](web/crt-webgl.js) directly into any web app to filter a live `<video>`, `<canvas>`, or image:
+
+```js
+import { CrtWebGLRenderer } from "./crt-webgl.js";
+
+const crt = new CrtWebGLRenderer(canvas, { preset: "classic", halfResHalation: true });
+function frame(now) {
+  crt.render(videoElement, now / 1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+```
+
+## Install (CLI)
 
 Requires `ffmpeg` and `ffprobe` on `PATH`, plus Rust 1.88+.
 
@@ -36,7 +65,7 @@ cd crt-video
 cargo build --release
 ```
 
-## Usage
+## Usage (CLI)
 
 ```sh
 # Default classic CRT look -> writes input-crt.mp4
@@ -46,6 +75,9 @@ crt-video input.mp4
 crt-video input.mp4 -o out.mp4 --preset subtle
 crt-video input.mp4 -o out.mp4 --preset arcade
 crt-video input.mp4 -o out.mp4 --preset clean
+
+# Use a config exported from the live playground (or --dump-preset)
+crt-video input.mp4 --config crt-classic.json --scanlines 0.75
 
 # Trim, resize, or change frame rate
 crt-video input.mp4 -o clip.mp4 --start 10 --duration 5 --width 960 --fps 30
@@ -69,11 +101,11 @@ Settings resolve in order: **preset -> JSON config -> CLI flags**. Each layer on
 | `arcade` | Deeper curvature, stronger shadow mask, bloom, and noise |
 | `clean` | Neutral tint (`1,1,1`), static scanlines, no trails or noise (good for UI demos) |
 
-Export any preset to a JSON config file, tweak what you want, and layer CLI overrides on top:
+Export any preset to JSON from the CLI (or from the [live playground](https://yungalgo.github.io/crt-video/)):
 
 ```sh
 crt-video --preset classic --dump-preset > my-crt.json
-crt-video input.mp4 --config my-crt.json --scanlines 0.75 --tint 1,1,1
+crt-video input.mp4 --config my-crt.json --tint 1,1,1
 ```
 
 ## Options
@@ -126,9 +158,9 @@ Run `crt-video --help` for the full CLI reference. Core flags:
 
 </details>
 
-## Library Usage
+## Rust Library Usage
 
-Embed the pipeline in Rust via `crt_video::process_video`, or drive `crt_video::renderer::CrtRenderer` directly on raw `yuv420p` frame buffers:
+Embed the offline pipeline in Rust via `crt_video::process_video`, or drive `crt_video::renderer::CrtRenderer` directly on raw `yuv420p` frame buffers:
 
 ```rust
 use std::path::PathBuf;
@@ -158,10 +190,11 @@ let stats = process_video(&ProcessJob {
 
 ## How It Works
 
-`ffmpeg` decodes directly to raw `yuv420p` (handling rotation metadata, BT.709/full-range color, and VFR-to-CFR locking) into a bounded 3-thread pipeline (`decode -> GPU -> encode`). On the GPU, a fused 6-pass WGSL graph unpacks YUV, accumulates blurred phosphor persistence, applies softness, halation, curvature, scanlines, and filmic tonemapping, and packs back to `yuv420p` in a compute shader, keeping GPU execution overlapped with readback and avoiding CPU colorspace conversion.
+- **Offline CLI (`wgpu` + `ffmpeg`):** `ffmpeg` decodes directly to raw `yuv420p` (handling rotation metadata, BT.709/full-range color, and VFR-to-CFR locking) into a bounded 3-thread pipeline (`decode -> GPU -> encode`). On the GPU, a fused 6-pass WGSL graph unpacks YUV, accumulates blurred phosphor persistence, applies softness, halation, curvature, scanlines, and filmic tonemapping, and packs back to `yuv420p` in a compute shader, keeping GPU execution overlapped with readback and avoiding CPU colorspace conversion.
+- **Browser WebGL2 (`web/crt-webgl.js`):** Runs the same fragment shaders and MRT phosphor graph directly on `<video>`, `<canvas>`, and images (no YUV pack/unpack needed), with a 5-pass fused half-res halation path (65 dB PSNR / 0.9999 SSIM vs. full-res) and `requestVideoFrameCallback` dirty-skipping.
 
 ## License & Credits
 
 MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Shader math ported to WGSL from [`code4fukui/crt-filter`](https://github.com/code4fukui/crt-filter) (MIT), Mattias Gustavsson's [`crtview`](https://github.com/mattiasgustavsson/crtview) (MIT / Public Domain), and ultrabrite's PICO-8 CRT framework.
+Shader math ported from [`code4fukui/crt-filter`](https://github.com/code4fukui/crt-filter) (MIT), Mattias Gustavsson's [`crtview`](https://github.com/mattiasgustavsson/crtview) (MIT / Public Domain), and ultrabrite's PICO-8 CRT framework.
