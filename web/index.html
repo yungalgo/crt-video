@@ -151,7 +151,7 @@
   .stage-wrap {
     flex: 1;
     display: flex;
-    flex-direction: column;
+    align-items: stretch;
     gap: 10px;
     min-height: 0;
     position: relative;
@@ -171,22 +171,100 @@
     color: var(--accent);
     z-index: 10;
   }
-  .stage-row {
+  .stage-col {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px;
+    border-radius: 12px;
+    background: rgba(18, 22, 28, 0.55);
+    border: 1px solid #1e2632;
+  }
+  .stage-col.crt-col {
+    background: linear-gradient(180deg, rgba(74, 222, 128, 0.045) 0%, rgba(18, 22, 28, 0.65) 120px);
+    border-color: rgba(74, 222, 128, 0.3);
+    box-shadow: 0 0 28px rgba(74, 222, 128, 0.05);
+  }
+  .stage-col.hidden { display: none; }
+  .col-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px 2px;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    font-weight: 600;
+    color: var(--muted);
+    user-select: none;
+  }
+  .col-header .col-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .col-header .col-meta {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    letter-spacing: 0.02em;
+    text-transform: none;
+    font-weight: 500;
+    color: #6b788a;
+  }
+  .stage-col.crt-col .col-header { color: var(--accent); }
+  .stage-col.crt-col .col-header .col-meta { color: #86efac; opacity: 0.8; }
+  .col-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #4b5563;
+  }
+  .stage-col.crt-col .col-dot {
+    background: var(--accent);
+    box-shadow: 0 0 8px var(--accent);
+  }
+  .stage-bridge {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-top: 26px;
+    gap: 8px;
+    width: 22px;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .stage-bridge.hidden { display: none; }
+  .bridge-slot {
     flex: 1;
     display: flex;
-    gap: 10px;
-    min-height: 0;
     align-items: center;
     justify-content: center;
   }
-  .stage-row.hidden { display: none; }
+  .bridge-slot.hidden { display: none; }
+  .bridge-arrow {
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    border: 1px solid rgba(74, 222, 128, 0.25);
+    background: rgba(18, 22, 28, 0.9);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    line-height: 1;
+    opacity: 0.85;
+  }
   .pane {
     position: relative;
     flex: 1;
-    height: 100%;
+    min-height: 0;
     background: #000;
-    border: 1px solid var(--border);
-    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 8px;
     overflow: hidden;
     display: flex;
     align-items: center;
@@ -201,23 +279,27 @@
     object-fit: contain;
     display: block;
   }
-  .badge {
+  .row-tag {
     position: absolute;
-    top: 8px;
+    bottom: 8px;
     left: 8px;
-    background: rgba(8, 10, 14, 0.82);
+    background: rgba(8, 10, 14, 0.72);
     backdrop-filter: blur(6px);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    padding: 3px 8px;
-    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: var(--muted);
+    padding: 2px 7px;
+    border-radius: 5px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10.5px;
-    letter-spacing: 0.02em;
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
     pointer-events: none;
     z-index: 2;
   }
-  .badge.green { color: var(--accent); border-color: rgba(74, 222, 128, 0.35); }
-  .badge.blue { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.35); }
+  .stage-col.crt-col .row-tag {
+    color: rgba(230, 237, 243, 0.75);
+    border-color: rgba(74, 222, 128, 0.2);
+  }
 
   .drop-overlay {
     position: absolute;
@@ -333,7 +415,9 @@
     .app { grid-template-columns: 1fr; grid-template-rows: auto auto auto; height: auto; }
     header { flex-wrap: wrap; padding: 10px 12px; }
     .hud { margin-left: 0; }
-    .stage-row { min-height: 240px; flex-direction: column; }
+    .stage-wrap { flex-direction: column; }
+    .stage-bridge { display: none; }
+    .pane { min-height: 210px; }
     aside { border-left: 0; border-top: 1px solid var(--border); }
   }
 </style>
@@ -372,26 +456,40 @@
     </div>
 
     <div class="stage-wrap" id="stage-wrap">
-      <!-- Top row: Live UI (also used as primary canvas for File / Webcam tabs) -->
-      <div class="stage-row" id="row-top">
+      <!-- Left column: Unfiltered source(s) -->
+      <div class="stage-col orig-col" id="col-orig">
+        <div class="col-header">
+          <span class="col-title"><span class="col-dot"></span>Original</span>
+          <span class="col-meta">No effect</span>
+        </div>
         <div class="pane" id="pane-orig">
-          <div class="badge blue" id="badge-left-top">LIVE UI — ORIGINAL</div>
+          <span class="row-tag" id="tag-orig-1">Live UI</span>
           <canvas id="orig-canvas" width="1280" height="720"></canvas>
         </div>
-        <div class="pane" id="pane-crt">
-          <div class="badge green" id="badge-right-top">LIVE UI — WEBGL2 CRT (Opt 5-Pass · classic)</div>
-          <canvas id="gl-canvas" width="1280" height="720"></canvas>
+        <div class="pane" id="pane-orig-2">
+          <span class="row-tag">Test Card</span>
+          <canvas id="orig-canvas-2" width="1280" height="720"></canvas>
         </div>
       </div>
 
-      <!-- Bottom row: Broadcast Calibration Test Card (shown on UI / Test Card tab) -->
-      <div class="stage-row" id="row-bottom">
-        <div class="pane" id="pane-orig-2">
-          <div class="badge blue">TEST CARD — ORIGINAL</div>
-          <canvas id="orig-canvas-2" width="1280" height="720"></canvas>
+      <!-- Visual flow bridge between Original -> CRT Filter -->
+      <div class="stage-bridge" id="stage-bridge" aria-hidden="true">
+        <div class="bridge-slot"><span class="bridge-arrow">→</span></div>
+        <div class="bridge-slot" id="bridge-slot-2"><span class="bridge-arrow">→</span></div>
+      </div>
+
+      <!-- Right column: Live WebGL2 CRT output(s) -->
+      <div class="stage-col crt-col" id="col-crt">
+        <div class="col-header">
+          <span class="col-title"><span class="col-dot"></span>CRT Filter</span>
+          <span class="col-meta" id="col-crt-meta">Classic · Opt 5-Pass</span>
+        </div>
+        <div class="pane" id="pane-crt">
+          <span class="row-tag" id="tag-crt-1">Live UI</span>
+          <canvas id="gl-canvas" width="1280" height="720"></canvas>
         </div>
         <div class="pane" id="pane-crt-2">
-          <div class="badge green" id="badge-right-bottom">TEST CARD — WEBGL2 CRT (Opt 5-Pass · classic)</div>
+          <span class="row-tag">Test Card</span>
           <canvas id="gl-canvas-2" width="1280" height="720"></canvas>
         </div>
       </div>
@@ -845,13 +943,15 @@ function updateBadges() {
       : renderer.halfResHalation
       ? "Opt 5-Pass"
       : "Opt 6-Pass";
-  const topPrefix = currentTab === "uitest" ? "LIVE UI — " : "";
-  document.getElementById("badge-left-top").textContent = `${topPrefix}ORIGINAL`;
-  document.getElementById("badge-right-top").textContent = `${topPrefix}WEBGL2 CRT (${modeLabel} · ${currentPreset})`;
-  document.getElementById("badge-right-bottom").textContent = `TEST CARD — WEBGL2 CRT (${modeLabel} · ${currentPreset})`;
+  const presetCap = currentPreset[0].toUpperCase() + currentPreset.slice(1);
+  document.getElementById("col-crt-meta").textContent = `${presetCap} · ${modeLabel}`;
 
-  document.getElementById("pane-orig").classList.toggle("hidden", !sideBySide);
-  document.getElementById("pane-orig-2").classList.toggle("hidden", !sideBySide);
+  const showRowTag = currentTab === "uitest";
+  document.getElementById("tag-orig-1").style.display = showRowTag ? "" : "none";
+  document.getElementById("tag-crt-1").style.display = showRowTag ? "" : "none";
+
+  document.getElementById("col-orig").classList.toggle("hidden", !sideBySide);
+  document.getElementById("stage-bridge").classList.toggle("hidden", !sideBySide);
   document.getElementById("btn-sbs").classList.toggle("active", sideBySide);
   document.getElementById("btn-sbs").textContent = `Side-by-Side: ${sideBySide ? "ON" : "OFF"}`;
 }
@@ -919,7 +1019,9 @@ function setTab(tab) {
   const isBench = tab === "bench";
   const isUiTest = tab === "uitest";
   document.getElementById("stage-wrap").style.display = isBench ? "none" : "flex";
-  document.getElementById("row-bottom").classList.toggle("hidden", !isUiTest);
+  document.getElementById("pane-orig-2").classList.toggle("hidden", !isUiTest);
+  document.getElementById("pane-crt-2").classList.toggle("hidden", !isUiTest);
+  document.getElementById("bridge-slot-2").classList.toggle("hidden", !isUiTest);
   document.getElementById("bench-panel").classList.toggle("visible", isBench);
   document.getElementById("btn-play").style.display = isBench || tab === "webcam" ? "none" : "";
   document.getElementById("btn-sbs").style.display = isBench ? "none" : "";
